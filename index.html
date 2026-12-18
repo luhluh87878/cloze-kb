@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>個人知識庫與隨機挖空複習平台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- 全域訊息提示 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- 載入遮罩 -->
+  <div id="global-loader" class="loader-overlay hidden" role="status" aria-live="polite">
+    <div class="spinner"></div>
+    <p id="global-loader-text">載入中...</p>
+  </div>
+
+  <!-- ==================== 1. 登入畫面 ==================== -->
+  <main id="view-auth" class="auth-page">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-badge">KB</span>
+        <div>
+          <h1>個人知識庫挖空複習</h1>
+          <p class="muted">原文凍結・獨立題庫・雙層遺忘曲線</p>
+        </div>
+      </div>
+
+      <div class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-auth-tab="login">登入</button>
+        <button type="button" class="tab-btn" data-auth-tab="signup">建立帳號</button>
+      </div>
+
+      <form id="form-auth" class="stack" autocomplete="on">
+        <label class="field">
+          <span>電子郵件</span>
+          <input id="auth-email" type="email" required placeholder="you@example.com" autocomplete="email" />
+        </label>
+        <label class="field">
+          <span>密碼（至少 6 碼）</span>
+          <input id="auth-password" type="password" required minlength="6" placeholder="請輸入密碼" autocomplete="current-password" />
+        </label>
+        <button id="btn-auth-submit" type="submit" class="btn btn-primary btn-block">登入</button>
+      </form>
+
+      <div class="auth-links">
+        <button id="btn-auth-reset" type="button" class="btn-link">忘記密碼？</button>
+      </div>
+
+      <div class="divider"><span>或</span></div>
+      <button id="btn-auth-google" type="button" class="btn btn-outline btn-block">使用 Google 登入（輔助）</button>
+      <p class="hint small">提示：若使用 LINE 等 App 內建瀏覽器開啟，Google 登入可能被擋下，建議改用電子郵件／密碼或一般瀏覽器。</p>
+      <p id="auth-error" class="error-text hidden" role="alert"></p>
+    </div>
+  </main>
+
+  <!-- ==================== 2. 主應用程式外殼 ==================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-badge small">KB</span>
+        <span class="topbar-title">知識庫挖空複習</span>
+        <span id="sync-status" class="status-pill status-ok">已同步</span>
+      </div>
+      <nav class="main-nav" aria-label="主導覽">
+        <button type="button" class="nav-btn active" data-nav="dashboard">儀表板</button>
+        <button type="button" class="nav-btn" data-nav="library">知識庫</button>
+        <button type="button" class="nav-btn" data-nav="practice-entry">練習</button>
+        <button type="button" class="nav-btn" data-nav="errors">錯題</button>
+        <button type="button" class="nav-btn" data-nav="settings">設定</button>
+      </nav>
+      <div class="topbar-right">
+        <span id="user-email-label" class="user-email muted"></span>
+        <button id="btn-logout" type="button" class="btn btn-sm btn-outline">登出</button>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <!-- ---------- 2.1 儀表板 ---------- -->
+      <section id="view-dashboard" class="view active">
+        <div class="section-header">
+          <div>
+            <h2>個人學習總覽</h2>
+            <p class="muted">統計與現有文章完全同步（對齊本機凌晨 4:00 換日）</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-dash-new-article" type="button" class="btn btn-outline">＋ 新增文章</button>
+            <button id="btn-dash-start-random" type="button" class="btn btn-primary">開始隨機練習</button>
+          </div>
+        </div>
+
+        <div id="resume-banner-dash" class="banner banner-info hidden">
+          <span>你有一份尚未完成的練習草稿，要繼續作答嗎？</span>
+          <div class="banner-actions">
+            <button id="btn-resume-session" type="button" class="btn btn-sm btn-primary">繼續作答</button>
+            <button id="btn-discard-session" type="button" class="btn btn-sm btn-outline">放棄草稿</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card"><span class="kpi-label">文章總數</span><strong id="kpi-articles">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">候選知識點</span><strong id="kpi-phrases">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">累積練習次數</span><strong id="kpi-sessions">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">累積答題數</span><strong id="kpi-answers">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">整體正確率</span><strong id="kpi-accuracy">—</strong></div>
+          <div class="kpi-card kpi-accent"><span class="kpi-label">待複習文章</span><strong id="kpi-due-articles">0</strong></div>
+          <div class="kpi-card kpi-warn"><span class="kpi-label">待補強概念</span><strong id="kpi-weak-concepts">0</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>分類學習統計</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>分類</th>
+                  <th>文章數</th>
+                  <th>練習次數</th>
+                  <th>平均正確率</th>
+                  <th>待複習</th>
+                </tr>
+              </thead>
+              <tbody id="dashboard-cat-stats">
+                <tr><td colspan="5" class="muted center">尚無資料</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.2 知識庫管理 ---------- -->
+      <section id="view-library" class="view hidden">
+        <div class="section-header">
+          <div>
+            <h2>知識庫管理</h2>
+            <p class="muted">文章建檔後原文不可編輯，題庫與原文分離保存（單篇靜態上限 20 KB）</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-lib-new-article" type="button" class="btn btn-primary">＋ 新增文章</button>
+          </div>
+        </div>
+
+        <div class="library-layout">
+          <aside class="card category-panel">
+            <div class="card-header">
+              <h3>分類樹</h3>
+              <button id="btn-cat-add-root" type="button" class="btn btn-sm btn-outline">＋</button>
+            </div>
+            <div id="category-tree-list" class="cat-tree"></div>
+            <div class="cat-panel-footer">
+              <button id="btn-cat-practice-selected" type="button" class="btn btn-sm btn-primary btn-block" disabled>練習此分類（含子分類）</button>
+            </div>
+          </aside>
+
+          <div class="card article-panel">
+            <div class="search-toolbar">
+              <input id="lib-search-input" type="search" placeholder="搜尋標題或摘要..." />
+              <button id="btn-lib-deep-search" type="button" class="btn btn-outline">搜尋全文與題庫</button>
+              <select id="lib-status-filter" aria-label="篩選文章狀態">
+                <option value="all">全部狀態</option>
+                <option value="ready">可練習</option>
+                <option value="needs_candidates">待建題庫</option>
+              </select>
+            </div>
+            <p id="lib-search-hint" class="hint small">目前範圍：<span id="lib-scope-label">全知識庫</span></p>
+            <div id="article-list" class="article-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.3 候選題庫管理 ---------- -->
+      <section id="view-bank" class="view hidden">
+        <div class="section-header">
+          <div>
+            <button id="btn-bank-back" type="button" class="btn-link">← 返回知識庫</button>
+            <h2 id="bank-article-title">文章標題</h2>
+            <p id="bank-article-meta" class="muted"></p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-bank-practice" type="button" class="btn btn-primary" disabled>練習此篇</button>
+          </div>
+        </div>
+
+        <div class="capacity-row">
+          <div class="cap-item">
+            <div class="cap-label"><span>題庫容量</span><span id="bank-cap-text">0 / 4,000 B</span></div>
+            <div class="progress-track"><div id="bank-cap-bar" class="progress-fill"></div></div>
+          </div>
+          <div class="cap-item">
+            <div class="cap-label"><span>最壞進度容量預估</span><span id="progress-cap-text">0 / 3,200 B</span></div>
+            <div class="progress-track"><div id="progress-cap-bar" class="progress-fill"></div></div>
+          </div>
+        </div>
+
+        <div class="bank-tools-grid">
+          <!-- AI 分析卡片 -->
+          <div class="card">
+            <h3>AI 辨識候選字句</h3>
+            <p class="hint small">預設採免金鑰 Prompt 貼回 JSON（安全零費用）。若設定頁已填入本機 BYOK 金鑰，也可嘗試直連分析。</p>
+            <div class="btn-row">
+              <button id="btn-ai-copy-prompt" type="button" class="btn btn-outline btn-sm">產生並複製 Prompt</button>
+              <button id="btn-ai-byok-run" type="button" class="btn btn-primary btn-sm">使用本機 BYOK 分析</button>
+            </div>
+            <label class="field mt-sm">
+              <span>貼回 AI 回傳的 JSON</span>
+              <textarea id="ai-json-input" rows="4" placeholder='貼上 AI 產生的 JSON 陣列或含 markdown 框線的回覆...'></textarea>
+            </label>
+            <button id="btn-ai-import-json" type="button" class="btn btn-outline btn-sm">驗證原文並匯入題庫</button>
+          </div>
+
+          <!-- 手動新增字句卡片 -->
+          <div class="card">
+            <h3>手動新增候選字句</h3>
+            <p class="hint small">大小寫與字形須完全符合原文。若與既有位置重疊，將保留不重疊的獨立位置。</p>
+            <div class="inline-form">
+              <input id="manual-phrase-input" type="text" placeholder="輸入原文中存在的完整字句" />
+              <button id="btn-manual-phrase-add" type="button" class="btn btn-primary">新增</button>
+            </div>
+            <div class="mt-sm">
+              <button id="btn-bank-refill-occ" type="button" class="btn btn-outline btn-sm">重新補齊所有可用位置</button>
+            </div>
+            <div id="bank-report-box" class="report-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="bank-layout">
+          <div class="card">
+            <h3>原文預覽（標亮目前題庫位置）</h3>
+            <div id="bank-content-preview" class="article-prose"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>候選字句清單</h3>
+              <span id="bank-phrase-summary" class="muted small">0 組 / 0 位置</span>
+            </div>
+            <div id="bank-phrase-list" class="phrase-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.4 練習入口 ---------- -->
+      <section id="view-practice-entry" class="view hidden">
+        <div class="section-header">
+          <div>
+            <h2>選擇練習方式</h2>
+            <p class="muted">每次練習只抽一篇文章，最多 15 個挖空位置（均衡加權隨機＋概念共用熟悉度）</p>
+          </div>
+        </div>
+
+        <div class="entry-grid">
+          <div class="card entry-card">
+            <h3>全知識庫隨機練習</h3>
+            <p class="muted">從所有已建題庫文章中，依據文章與概念雙層遺忘曲線挑選一篇。</p>
+            <button id="btn-entry-all" type="button" class="btn btn-primary btn-block">開始全庫練習</button>
+          </div>
+
+          <div class="card entry-card">
+            <h3>指定分類隨機練習</h3>
+            <p class="muted">包含所選分類及其底下所有子分類的文章。</p>
+            <select id="entry-category-select" aria-label="選擇練習分類"></select>
+            <button id="btn-entry-category" type="button" class="btn btn-primary btn-block">練習此分類</button>
+          </div>
+
+          <div class="card entry-card">
+            <h3>指定文章練習</h3>
+            <p class="muted">自行挑選一篇狀態為「可練習」的文章。</p>
+            <select id="entry-article-select" aria-label="選擇練習文章"></select>
+            <button id="btn-entry-article" type="button" class="btn btn-primary btn-block">練習此文章</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.5 拖曳填空練習 ---------- -->
+      <section id="view-practice" class="view hidden">
+        <div class="practice-header card">
+          <div class="practice-title-row">
+            <div>
+              <h2 id="practice-article-title">練習文章標題</h2>
+              <p class="muted small">
+                已填 <strong id="practice-filled-count">0</strong> / <strong id="practice-total-count">0</strong> 格
+                ・<span id="practice-draft-state">草稿已同步</span>
+              </p>
+            </div>
+            <div class="practice-controls">
+              <div class="segmented" role="group" aria-label="顯示模式">
+                <button type="button" class="seg-btn active" data-practice-view="focus">專注段落</button>
+                <button type="button" class="seg-btn" data-practice-view="full">全文檢視</button>
+              </div>
+              <button id="btn-practice-prev" type="button" class="btn btn-sm btn-outline">上一格</button>
+              <button id="btn-practice-next" type="button" class="btn btn-sm btn-outline">下一格</button>
+              <button id="btn-practice-exit" type="button" class="btn btn-sm btn-outline">暫離</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="practice-body" class="card article-prose practice-prose"></div>
+
+        <!-- 固定底部答案列 -->
+        <div class="sticky-answer-bar">
+          <div class="answer-bar-top">
+            <span class="hint small">可拖曳晶片或「先點答案，再點空格」；點已填空格再點他處可交換。</span>
+            <button id="btn-practice-submit" type="button" class="btn btn-primary" disabled>提交答案</button>
+          </div>
+          <div id="answer-bank" class="answer-bank" aria-label="答案選項區"></div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.6 批改與訂正 ---------- -->
+      <section id="view-result" class="view hidden">
+        <div id="result-banner" class="card result-banner">
+          <div>
+            <h2 id="result-headline">練習完成</h2>
+            <p id="result-subtext" class="muted"></p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-result-retry" type="button" class="btn btn-outline">再練一次本篇</button>
+            <button id="btn-result-next" type="button" class="btn btn-primary">進入下一篇</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>批改結果</h3>
+          <div id="result-body" class="article-prose"></div>
+        </div>
+
+        <div id="result-wrong-card" class="card hidden">
+          <h3>錯誤知識點訂正詳情</h3>
+          <div id="result-wrong-list" class="wrong-list"></div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.7 錯題紀錄 ---------- -->
+      <section id="view-errors" class="view hidden">
+        <div class="section-header">
+          <div>
+            <h2>錯題紀錄</h2>
+            <p class="muted">系統會自動透過雙層遺忘曲線安排複習，這裡也可手動追蹤</p>
+          </div>
+          <div class="segmented" role="group" aria-label="錯題篩選">
+            <button type="button" class="seg-btn active" data-error-tab="weak">目前待補強</button>
+            <button type="button" class="seg-btn" data-error-tab="history">歷史曾答錯</button>
+          </div>
+        </div>
+        <div class="card">
+          <div id="errors-list" class="errors-list"></div>
+        </div>
+      </section>
+
+      <!-- ---------- 2.8 設定與本機 BYOK ---------- -->
+      <section id="view-settings" class="view hidden">
+        <div class="section-header">
+          <div>
+            <h2>設定與維護</h2>
+            <p class="muted">API 金鑰僅保存於此瀏覽器的本機儲存空間，絕不會寫入雲端資料庫</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>選填：本機 BYOK AI 設定</h3>
+          <p class="hint small">提醒：共用裝置請勿填寫金鑰；部分 AI 服務端點在瀏覽器直連時可能受 CORS 限制，無法連線時可改用免金鑰 Prompt 貼回模式。</p>
+          <form id="form-byok" class="stack">
+            <label class="field">
+              <span>API 格式</span>
+              <select id="byok-provider">
+                <option value="gemini">Google Gemini（REST API）</option>
+                <option value="openai_compat">OpenAI 相容端點</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>端點 URL（選填，留空用預設）</span>
+              <input id="byok-endpoint" type="url" placeholder="https://..." />
+            </label>
+            <label class="field">
+              <span>模型名稱（選填）</span>
+              <input id="byok-model" type="text" placeholder="留空使用預設模型" />
+            </label>
+            <label class="field">
+              <span>API Key</span>
+              <input id="byok-key" type="password" placeholder="僅存本機 localStorage" autocomplete="off" />
+            </label>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary btn-sm">儲存於本機</button>
+              <button id="btn-byok-clear" type="button" class="btn btn-outline btn-sm">清除本機金鑰</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>快取與歷史紀錄維護</h3>
+          <div class="setting-row">
+            <div>
+              <strong>本機全文搜尋快取（IndexedDB）</strong>
+              <p class="muted small" id="idb-cache-info">用來加速跨文章全文搜尋，清除後下次搜尋時再重新下載。</p>
+            </div>
+            <button id="btn-clear-idb" type="button" class="btn btn-outline btn-sm">清除快取</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <strong>清理舊練習快照紀錄</strong>
+              <p class="muted small">僅刪除已完成的舊練習快照以節省空間，不會影響目前文章與概念熟悉度。</p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-prune-30" type="button" class="btn btn-outline btn-sm">清理 30 天前</button>
+              <button id="btn-prune-90" type="button" class="btn btn-outline btn-sm">清理 90 天前</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== 3. 新增文章匯入預覽視窗 ==================== -->
+  <div id="modal-article-import" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-import-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="modal-import-title">新增文章（確認後原文將凍結）</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-article-import" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body stack">
+        <div class="grid-2">
+          <label class="field">
+            <span>文章標題</span>
+            <input id="import-title" type="text" maxlength="180" placeholder="例如：細胞膜的物質運輸" />
+          </label>
+          <label class="field">
+            <span>所屬分類</span>
+            <select id="import-category"></select>
+          </label>
+        </div>
+
+        <div class="file-import-bar">
+          <label class="btn btn-outline btn-sm file-btn">
+            上傳 TXT / PDF / DOCX
+            <input id="import-file-input" type="file" accept=".txt,.pdf,.docx" hidden />
+          </label>
+          <button id="btn-import-unwrap" type="button" class="btn btn-outline btn-sm">合併段落內硬換行</button>
+          <button id="btn-import-dehyphen" type="button" class="btn btn-outline btn-sm">接回英文行尾斷字</button>
+          <span id="import-source-badge" class="muted small">來源：貼上文字</span>
+        </div>
+
+        <label class="field">
+          <span>純文字預覽編輯（可先修正斷行，按下建立後即不可再改）</span>
+          <textarea id="import-content" rows="12" placeholder="貼上任意語言的文章內容，或由上方匯入檔案..."></textarea>
+        </label>
+
+        <div class="cap-item">
+          <div class="cap-label">
+            <span id="import-count-ref">CJK 0 字・空白分隔 0 詞</span>
+            <span id="import-byte-text">0 / 11,000 B</span>
+          </div>
+          <div class="progress-track"><div id="import-byte-bar" class="progress-fill"></div></div>
+        </div>
+        <p id="import-error" class="error-text hidden" role="alert"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline" data-close-modal="modal-article-import">取消</button>
+        <button id="btn-import-submit" type="button" class="btn btn-primary">確認凍結並建立文章</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 4. 通用確認／表單視窗 ==================== -->
+  <div id="modal-generic" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-generic-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-generic-title">操作</h3>
+        <button type="button" class="btn-icon" data-close-modal="modal-generic" aria-label="關閉">✕</button>
+      </div>
+      <div id="modal-generic-body" class="modal-body stack"></div>
+      <div id="modal-generic-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
