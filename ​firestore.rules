@@ -1,0 +1,179 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() > 0 && val.size() <= maxLen);
+    }
+
+    function articleState(uid, articleId) {
+      return get(/databases/$(database)/documents/users/$(uid)/articleMeta/$(articleId)).data.status;
+    }
+
+    function articleIsActive(uid, articleId) {
+      return exists(/databases/$(database)/documents/users/$(uid)/articleMeta/$(articleId))
+        && articleState(uid, articleId) in ['needs_candidates', 'ready'];
+    }
+
+    match /users/{uid} {
+      // 僅開放底下明確列出的文件與子集合
+      allow read, write: if false;
+
+      // 1. 個人偏好與可調排程參數（單一文件，不存放敏感 API 金鑰）
+      match /settings/{docId} {
+        allow read, create, update, delete: if isOwner(uid) && docId == 'main';
+      }
+
+      // 2. 整棵分類樹（單一文件，單文件交易防循環與防同層同名）
+      match /categoryTree/{docId} {
+        allow read, create, delete: if isOwner(uid) && docId == 'main';
+        allow update: if isOwner(uid)
+          && docId == 'main'
+          && request.resource.data.nodes is map
+          && request.resource.data.rev is int
+          && request.resource.data.rev > resource.data.rev;
+      }
+
+      // 3. 文章中繼資料與雙層複習摘要（每篇 1 份，目標 ≤ 1,000 bytes）
+      match /articleMeta/{articleId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isNonEmptyString(request.resource.data.title, 180)
+          && request.resource.data.summary is string
+          && request.resource.data.summary.size() <= 260
+          && isOptionalString(request.resource.data.categoryId, 128)
+          && request.resource.data.sourceType in ['paste', 'txt', 'pdf', 'docx']
+          && request.resource.data.byteSize is int
+          && request.resource.data.byteSize >= 1
+          && request.resource.data.byteSize <= 11000
+          && request.resource.data.cjkCount is int
+          && request.resource.data.cjkCount >= 0
+          && request.resource.data.wordCount is int
+          && request.resource.data.wordCount >= 0
+          && request.resource.data.status == 'needs_candidates'
+          && request.resource.data.phraseCount is int
+          && request.resource.data.phraseCount == 0
+          && request.resource.data.occurrenceCount is int
+          && request.resource.data.occurrenceCount == 0
+          && request.resource.data.bankRev is int
+          && request.resource.data.bankRev == 0;
+
+        allow update: if isOwner(uid)
+          && resource.data.status != 'deleting'
+          && isNonEmptyString(request.resource.data.title, 180)
+          && request.resource.data.summary == resource.data.summary
+          && request.resource.data.sourceType == resource.data.sourceType
+          && request.resource.data.byteSize == resource.data.byteSize
+          && request.resource.data.cjkCount == resource.data.cjkCount
+          && request.resource.data.wordCount == resource.data.wordCount
+          && isOptionalString(request.resource.data.categoryId, 128)
+          && request.resource.data.phraseCount is int
+          && request.resource.data.phraseCount >= 0
+          && request.resource.data.occurrenceCount is int
+          && request.resource.data.occurrenceCount >= 0
+          && request.resource.data.bankRev is int
+          && request.resource.data.bankRev >= resource.data.bankRev
+          && (
+            (request.resource.data.status == 'ready' && request.resource.data.occurrenceCount >= 1)
+            || (request.resource.data.status == 'needs_candidates' && request.resource.data.occurrenceCount == 0)
+            || (request.resource.data.status == 'deleting')
+          );
+
+        // 僅允許在標記為 deleting 後由清理流程刪除
+        allow delete: if isOwner(uid) && resource.data.status == 'deleting';
+      }
+
+      // 4. 不可變文章正文（每篇 1 份，≤ 11,000 bytes，建檔後禁止修改）
+      match /articleBodies/{articleId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.content is string
+          && request.resource.data.content.size() >= 1
+          && request.resource.data.content.size() <= 11000
+          && request.resource.data.byteSize is int
+          && request.resource.data.byteSize == request.resource.data.content.size();
+        allow update: if false;
+        allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
+      }
+
+      // 5. 候選題庫緊湊快照（每篇 1 份，payload ≤ 4,000 bytes，單調遞增 bankRev）
+      match /articleBanks/{articleId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && articleIsActive(uid, articleId)
+          && request.resource.data.payload is string
+          && request.resource.data.payload.size() <= 4000
+          && request.resource.data.bankRev is int
+          && request.resource.data.bankRev == 0;
+
+        allow update: if isOwner(uid)
+          && articleIsActive(uid, articleId)
+          && request.resource.data.payload is string
+          && request.resource.data.payload.size() <= 4000
+          && request.resource.data.bankRev is int
+          && request.resource.data.bankRev > resource.data.bankRev;
+
+        allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
+      }
+
+      // 6. 概念熟悉度與位置曝光緊湊快照（每篇 1 份，payload ≤ 3,200 bytes）
+      match /articleProgress/{articleId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && articleIsActive(uid, articleId)
+          && request.resource.data.payload is string
+          && request.resource.data.payload.size() <= 3200;
+
+        allow update: if isOwner(uid)
+          && articleIsActive(uid, articleId)
+          && request.resource.data.payload is string
+          && request.resource.data.payload.size() <= 3200;
+
+        allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
+      }
+
+      // 7. 練習紀錄：題目快照不可變，作答草稿僅在 in_progress 時可更新並遞增 revision
+      match /practiceSessions/{sessionId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && isNonEmptyString(request.resource.data.articleId, 128)
+          && articleIsActive(uid, request.resource.data.articleId)
+          && request.resource.data.scopeType in ['all', 'category', 'article']
+          && request.resource.data.status == 'in_progress'
+          && request.resource.data.revision is int
+          && request.resource.data.revision == 0
+          && request.resource.data.questionSnapshot is string
+          && request.resource.data.questionSnapshot.size() > 0
+          && request.resource.data.questionSnapshot.size() <= 16000
+          && request.resource.data.draftAnswers is map;
+
+        allow update: if isOwner(uid)
+          && resource.data.status == 'in_progress'
+          && request.resource.data.articleId == resource.data.articleId
+          && request.resource.data.scopeType == resource.data.scopeType
+          && request.resource.data.questionSnapshot == resource.data.questionSnapshot
+          && request.resource.data.revision is int
+          && request.resource.data.revision > resource.data.revision
+          && request.resource.data.status in ['in_progress', 'completed']
+          && request.resource.data.draftAnswers is map
+          && (
+            request.resource.data.status == 'in_progress'
+            || request.resource.data.resultSnapshot is string
+          );
+
+        allow delete: if isOwner(uid)
+          && (!exists(/databases/$(database)/documents/users/$(uid)/articleMeta/$(resource.data.articleId))
+              || articleState(uid, resource.data.articleId) == 'deleting');
+      }
+    }
+  }
+}
