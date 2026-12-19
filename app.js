@@ -362,6 +362,165 @@ async function idbGetAllForUser(u = uid()) {
   });
 }
 
+async function idbGetOne(articleId, u = uid()) {
+  const idb = await openIdb();
+  if (!idb || !u || !articleId) return null;
+  return new Promise((resolve) => {
+    const tx = idb.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(`${u}_${articleId}`);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => resolve(null);
+  });
+}
+
+function saveOfflineWorkspaceMeta(u = uid()) {
+  if (!u) return;
+  try {
+    localStorage.setItem(`cloze_kb_offline_meta_${u}`, JSON.stringify({
+      categoryNodes: state.categoryNodes,
+      categoryRev: state.categoryRev,
+      articles: state.articles,
+      savedAt: Date.now(),
+    }));
+  } catch {}
+}
+
+function loadOfflineWorkspaceMeta(u = uid()) {
+  if (!u) return null;
+  try {
+    const raw = localStorage.getItem(`cloze_kb_offline_meta_${u}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getPendingSyncQueue(u = uid()) {
+  if (!u) return [];
+  try {
+    const raw = localStorage.getItem(`cloze_kb_pending_sync_${u}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function setPendingSyncQueue(queue, u = uid()) {
+  if (!u) return;
+  try {
+    if (queue.length === 0) localStorage.removeItem(`cloze_kb_pending_sync_${u}`);
+    else localStorage.setItem(`cloze_kb_pending_sync_${u}`, JSON.stringify(queue));
+  } catch {}
+}
+
+async function precacheReadyArticles(articles) {
+  const ready = articles.filter((a) => a.status === 'ready').slice(0, 30);
+  for (const art of ready) {
+    try {
+      const existing = await idbGetOne(art.id);
+      if (existing && existing.content && existing.bank && existing.bankRev === art.bankRev && existing.progress) {
+        continue;
+      }
+      const [bSnap, kSnap, pSnap] = await Promise.all([
+        getDoc(bodyRef(art.id)),
+        getDoc(bankRef(art.id)),
+        getDoc(progRef(art.id)),
+      ]);
+      if (!bSnap.exists() || !kSnap.exists()) continue;
+      await idbPut({
+        key: `${uid()}_${art.id}`,
+        uid: uid(),
+        articleId: art.id,
+        title: art.title,
+        summary: art.summary || '',
+        content: bSnap.data().content || '',
+        bank: decodeBankPayload(kSnap.data().payload),
+        bankRev: art.bankRev || 0,
+        progress: pSnap.exists() ? decodeProgressPayload(pSnap.data().payload) : createEmptyProgress(),
+        updatedAt: Date.now(),
+      });
+    } catch {
+      break;
+    }
+  }
+}
+
+async function syncPendingOfflineResults() {
+  const u = uid();
+  if (!u || !navigator.onLine) return 0;
+  const queue = getPendingSyncQueue(u);
+  if (queue.length === 0) return 0;
+
+  const remaining = [];
+  let syncedCount = 0;
+
+  for (const item of queue) {
+    try {
+      const sesId = item.sessionId.startsWith('offline_') ? genId('ses') : item.sessionId;
+      await runTransaction(db, async (tx) => {
+        const sRef = sessionRef(sesId);
+        const mRef = metaRef(item.articleId);
+        const kRef = bankRef(item.articleId);
+        const prRef = progRef(item.articleId);
+
+        const [sSnap, mSnap, kSnap, prSnap] = await Promise.all([
+          tx.get(sRef), tx.get(mRef), tx.get(kRef), tx.get(prRef),
+        ]);
+        if (!mSnap.exists() || mSnap.data().status === 'deleting') return;
+
+        const snapshot = JSON.parse(item.questionSnapshot);
+        const graded = gradePracticeSession(snapshot, item.draftAnswers, item.timingSlots);
+        const bank = kSnap.exists() ? decodeBankPayload(kSnap.data().payload) : createEmptyBank();
+        const curProg = prSnap.exists() ? decodeProgressPayload(prSnap.data().payload) : createEmptyProgress();
+        const settled = settlePracticeResult(bank, curProg, mSnap.data(), graded, item.todayDay);
+        const progPayload = encodeProgressPayload(settled.progress);
+        const now = item.completedAt || Date.now();
+
+        if (prSnap.exists()) tx.update(prRef, { payload: progPayload, updatedAt: now });
+        else tx.set(prRef, { payload: progPayload, updatedAt: now });
+        tx.update(mRef, { ...settled.metaPatch, updatedAt: now });
+
+        if (!sSnap.exists()) {
+          tx.set(sRef, {
+            articleId: item.articleId,
+            articleTitle: mSnap.data().title || '',
+            scopeType: item.scopeType || 'all',
+            scopeCategoryId: item.scopeCategoryId || null,
+            status: 'completed',
+            revision: 1,
+            questionSnapshot: item.questionSnapshot,
+            draftAnswers: item.draftAnswers,
+            resultSnapshot: JSON.stringify(graded),
+            completedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          });
+        } else if (sSnap.data().status === 'in_progress') {
+          tx.update(sRef, {
+            status: 'completed',
+            revision: (sSnap.data().revision || 0) + 1,
+            draftAnswers: item.draftAnswers,
+            resultSnapshot: JSON.stringify(graded),
+            completedAt: now,
+            updatedAt: now,
+          });
+        }
+      });
+      syncedCount += 1;
+    } catch {
+      remaining.push(item);
+    }
+  }
+
+  setPendingSyncQueue(remaining, u);
+  if (syncedCount > 0) {
+    showToast(`已自動同步 ${syncedCount} 筆離線完成的練習紀錄！`, 'success', 4500);
+    setSyncStatus('ok', '已同步');
+  }
+  return syncedCount;
+}
+
 async function idbPut(entry) {
   const idb = await openIdb();
   if (!idb) return;
@@ -445,7 +604,10 @@ function switchView(viewName) {
 async function loadWorkspace() {
   setLoading(true, '正在同步雲端知識庫...');
   try {
+    if (!navigator.onLine) throw new Error('OFFLINE');
     setSyncStatus('warn', '同步中');
+    await syncPendingOfflineResults();
+
     // 1. 載入分類樹（1 次讀取）
     const treeSnap = await getDoc(catTreeRef());
     if (treeSnap.exists()) {
@@ -471,6 +633,7 @@ async function loadWorkspace() {
     });
     activeArticles.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     state.articles = activeArticles;
+    saveOfflineWorkspaceMeta();
 
     // 3. 檢查是否有未完成的練習草稿
     const qInProg = query(sessionsCol(), where('status', '==', 'in_progress'));
@@ -478,7 +641,6 @@ async function loadWorkspace() {
     const inProgs = [];
     sSnap.forEach((docSnap) => {
       const d = docSnap.data();
-      // 若所屬文章已不在 activeArticles 中（例如正在刪除），略過
       if (activeArticles.some((a) => a.id === d.articleId)) {
         inProgs.push({ id: docSnap.id, ...d });
       }
@@ -495,18 +657,33 @@ async function loadWorkspace() {
 
     setSyncStatus('ok', '已同步');
 
-    // 5. 若有上次中斷在 deleting 的殘留文章，於背景自動續清
     if (deletingIds.length > 0) {
       resumeDeletingArticles(deletingIds).catch(() => {});
     }
+
+    // 背景預先快取已建題庫文章供離線練習
+    precacheReadyArticles(activeArticles).catch(() => {});
 
     renderDashboard();
     renderCategoryTree();
     renderArticleList();
     renderPracticeEntry();
   } catch (err) {
-    setSyncStatus('err', '同步失敗');
-    showToast(`載入失敗：${formatErr(err)}`, 'error', 5000);
+    const cached = loadOfflineWorkspaceMeta();
+    if (cached && Array.isArray(cached.articles)) {
+      state.categoryNodes = cached.categoryNodes || {};
+      state.categoryRev = cached.categoryRev || 0;
+      state.articles = cached.articles;
+      setSyncStatus('warn', '離線模式');
+      showToast('目前已切換至離線模式，可正常瀏覽知識庫與進行離線練習。', 'warn', 4500);
+      renderDashboard();
+      renderCategoryTree();
+      renderArticleList();
+      renderPracticeEntry();
+    } else {
+      setSyncStatus('err', '同步失敗');
+      showToast(`載入失敗：${formatErr(err)}`, 'error', 5000);
+    }
   } finally {
     setLoading(false);
   }
@@ -2022,18 +2199,52 @@ async function startPractice({ scopeType, categoryId = null, articleId = null })
 
   try {
     setLoading(true, '正在依遺忘曲線組題...');
-    const [bSnap, kSnap, pSnap] = await Promise.all([
-      getDoc(bodyRef(chosen.id)),
-      getDoc(bankRef(chosen.id)),
-      getDoc(progRef(chosen.id)),
-    ]);
-    if (!bSnap.exists() || !kSnap.exists()) {
-      showToast('找不到文章正文或題庫資料。', 'error');
-      return;
+    let content = '';
+    let bank = null;
+    let progress = null;
+    let isOfflineSession = !navigator.onLine;
+
+    if (!isOfflineSession) {
+      try {
+        const [bSnap, kSnap, pSnap] = await Promise.all([
+          getDoc(bodyRef(chosen.id)),
+          getDoc(bankRef(chosen.id)),
+          getDoc(progRef(chosen.id)),
+        ]);
+        if (!bSnap.exists() || !kSnap.exists()) {
+          showToast('找不到文章正文或題庫資料。', 'error');
+          return;
+        }
+        content = bSnap.data().content || '';
+        bank = decodeBankPayload(kSnap.data().payload);
+        progress = pSnap.exists() ? decodeProgressPayload(pSnap.data().payload) : createEmptyProgress();
+        idbPut({
+          key: `${uid()}_${chosen.id}`,
+          uid: uid(),
+          articleId: chosen.id,
+          title: chosen.title,
+          summary: chosen.summary || '',
+          content,
+          bank,
+          bankRev: chosen.bankRev || 0,
+          progress,
+          updatedAt: Date.now(),
+        }).catch(() => {});
+      } catch (netErr) {
+        isOfflineSession = true;
+      }
     }
-    const content = bSnap.data().content || '';
-    const bank = decodeBankPayload(kSnap.data().payload);
-    const progress = pSnap.exists() ? decodeProgressPayload(pSnap.data().payload) : createEmptyProgress();
+
+    if (isOfflineSession) {
+      const cached = await idbGetOne(chosen.id);
+      if (!cached || !cached.content || !cached.bank) {
+        showToast('目前離線，且此篇文章尚未快取至本機，請先在有網路時開啟過一次。', 'error', 5000);
+        return;
+      }
+      content = cached.content;
+      bank = cached.bank;
+      progress = cached.progress || createEmptyProgress();
+    }
 
     if (bank.occurrences.length === 0) {
       showToast('此文章目前沒有可用的候選位置，請先補建題庫。', 'warn');
@@ -2048,20 +2259,31 @@ async function startPractice({ scopeType, categoryId = null, articleId = null })
       return;
     }
 
-    const sessionId = genId('ses');
     const now = Date.now();
-    await setDoc(sessionRef(sessionId), {
-      articleId: chosen.id,
-      articleTitle: chosen.title,
-      scopeType,
-      scopeCategoryId: categoryId || null,
-      status: 'in_progress',
-      revision: 0,
-      questionSnapshot: snapshotJson,
-      draftAnswers: {},
-      createdAt: now,
-      updatedAt: now,
-    });
+    let sessionId = genId('ses');
+    if (!isOfflineSession) {
+      try {
+        await setDoc(sessionRef(sessionId), {
+          articleId: chosen.id,
+          articleTitle: chosen.title,
+          scopeType,
+          scopeCategoryId: categoryId || null,
+          status: 'in_progress',
+          revision: 0,
+          questionSnapshot: snapshotJson,
+          draftAnswers: {},
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        isOfflineSession = true;
+      }
+    }
+
+    if (isOfflineSession) {
+      sessionId = `offline_${sessionId}`;
+      showToast('離線練習模式：作答完成後將暫存於本機，連線後自動同步。', 'info', 4500);
+    }
 
     state.inProgressSession = {
       id: sessionId,
@@ -2555,6 +2777,37 @@ function handleSlotClick(slotIndex) {
   renderPracticeView();
 }
 
+function findNearestSlot(clientX, clientY, tolerancePx = 30) {
+  const under = document.elementsFromPoint(clientX, clientY);
+  const direct = under.find((n) => n.classList && n.classList.contains('cloze-slot'));
+  if (direct) return direct;
+
+  let bestNode = null;
+  let bestDist = Infinity;
+  for (const node of state.practice.slotNodes.values()) {
+    const rect = node.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) continue;
+    const dx = Math.max(rect.left - clientX, 0, clientX - rect.right);
+    const dy = Math.max(rect.top - clientY, 0, clientY - rect.bottom);
+    const dist = Math.hypot(dx, dy);
+    if (dist <= tolerancePx && dist < bestDist) {
+      bestDist = dist;
+      bestNode = node;
+    }
+  }
+  return bestNode;
+}
+
+function isNearAnswerBar(clientX, clientY, tolerancePx = 24) {
+  const bar = document.querySelector('#view-practice .sticky-answer-bar');
+  if (!bar) return false;
+  const rect = bar.getBoundingClientRect();
+  return clientX >= rect.left - tolerancePx
+    && clientX <= rect.right + tolerancePx
+    && clientY >= rect.top - tolerancePx
+    && clientY <= rect.bottom + tolerancePx;
+}
+
 function beginPointerDrag(e, payload) {
   if (e.button !== undefined && e.button !== 0) return;
   const startX = e.clientX;
@@ -2589,18 +2842,14 @@ function beginPointerDrag(e, payload) {
     ghost.style.top = `${ev.clientY}px`;
 
     clearDropHighlight();
-    const under = document.elementsFromPoint(ev.clientX, ev.clientY);
-    const slotHit = under.find((n) => n.classList && n.classList.contains('cloze-slot'));
+    const slotHit = findNearestSlot(ev.clientX, ev.clientY, 30);
     if (slotHit) {
       slotHit.classList.add('is-drop-target');
       currentDropEl = slotHit;
-    } else if (payload.type === 'slot') {
-      const bankHit = under.find((n) => n.id === 'answer-bank' || n.classList?.contains('sticky-answer-bar'));
-      if (bankHit) {
-        const ab = $('answer-bank');
-        ab.classList.add('is-drop-target');
-        currentDropEl = ab;
-      }
+    } else if (payload.type === 'slot' && isNearAnswerBar(ev.clientX, ev.clientY, 24)) {
+      const ab = $('answer-bank');
+      ab.classList.add('is-drop-target');
+      currentDropEl = ab;
     }
   };
 
@@ -2618,17 +2867,13 @@ function beginPointerDrag(e, payload) {
     state.practice.justDragged = true;
     setTimeout(() => { state.practice.justDragged = false; }, 80);
 
-    const under = document.elementsFromPoint(ev.clientX, ev.clientY);
-    const slotHit = under.find((n) => n.classList && n.classList.contains('cloze-slot'));
+    const slotHit = findNearestSlot(ev.clientX, ev.clientY, 30);
     if (slotHit && slotHit.dataset.slotIndex !== undefined) {
       assignChipToSlot(payload.tokenId, Number(slotHit.dataset.slotIndex));
       return;
     }
-    if (payload.type === 'slot') {
-      const bankHit = under.find((n) => n.id === 'answer-bank' || n.classList?.contains('sticky-answer-bar'));
-      if (bankHit) {
-        removeTokenFromSlot(payload.slotIndex);
-      }
+    if (payload.type === 'slot' && isNearAnswerBar(ev.clientX, ev.clientY, 24)) {
+      removeTokenFromSlot(payload.slotIndex);
     }
   };
 
@@ -2759,6 +3004,10 @@ async function handleSubmitPractice() {
     let finalProgress = null;
     let alreadyCompleted = false;
 
+    if (p.sessionId.startsWith('offline_') || !navigator.onLine) {
+      throw new Error('OFFLINE_SUBMIT');
+    }
+
     await runTransaction(db, async (tx) => {
       const sRef = sessionRef(p.sessionId);
       const mRef = metaRef(p.articleId);
@@ -2827,6 +3076,7 @@ async function handleSubmitPractice() {
     if (finalMetaPatch) {
       const art = state.articles.find((a) => a.id === p.articleId);
       if (art) Object.assign(art, finalMetaPatch);
+      saveOfflineWorkspaceMeta();
     }
 
     state.inProgressSession = null;
@@ -2846,6 +3096,58 @@ async function handleSubmitPractice() {
     renderResultView(finalGraded, p.content, finalProgress, p.articleId, p.scopeType, p.scopeCategoryId);
     switchView('result');
   } catch (err) {
+    const isOfflineErr = err?.message === 'OFFLINE_SUBMIT'
+      || !navigator.onLine
+      || err?.code === 'unavailable'
+      || /offline|network/i.test(err?.message || '');
+
+    if (isOfflineErr) {
+      try {
+        const cached = await idbGetOne(p.articleId);
+        const bank = cached?.bank || createEmptyBank();
+        const curProg = cached?.progress || createEmptyProgress();
+        const art = state.articles.find((a) => a.id === p.articleId) || { id: p.articleId };
+
+        const offlineGraded = gradePracticeSession(p.snapshot, draftToSubmit, timingToSubmit);
+        const settled = settlePracticeResult(bank, curProg, art, offlineGraded, todayDay);
+
+        Object.assign(art, settled.metaPatch);
+        saveOfflineWorkspaceMeta();
+        if (cached) {
+          cached.progress = settled.progress;
+          cached.updatedAt = Date.now();
+          await idbPut(cached);
+        }
+
+        const queue = getPendingSyncQueue();
+        queue.push({
+          sessionId: p.sessionId,
+          articleId: p.articleId,
+          scopeType: p.scopeType,
+          scopeCategoryId: p.scopeCategoryId,
+          questionSnapshot: JSON.stringify(p.snapshot),
+          draftAnswers: draftToSubmit,
+          timingSlots: timingToSubmit,
+          todayDay,
+          completedAt: Date.now(),
+        });
+        setPendingSyncQueue(queue);
+
+        clearLocalDraftFallback(p.sessionId);
+        state.todayCompletedCount = (state.todayCompletedCount || 0) + 1;
+        state.inProgressSession = null;
+        state.lastPracticedArticleId = p.articleId;
+        setSyncStatus('warn', `待同步 (${queue.length})`);
+        showToast('離線批改完成！紀錄已暫存於本機，恢復網路後將自動同步。', 'info', 5000);
+
+        renderResultView(offlineGraded, p.content, settled.progress, p.articleId, p.scopeType, p.scopeCategoryId);
+        switchView('result');
+        return;
+      } catch (offlineHandleErr) {
+        console.error(offlineHandleErr);
+      }
+    }
+
     p.isSubmitting = false;
     resumePracticeTimer();
     renderPracticeView();
@@ -3264,6 +3566,43 @@ function bindEvents() {
     $('import-content').value = dehyphenateEnglish($('import-content').value);
     updateImportCounters();
   });
+  if ($('btn-import-to-table')) {
+    $('btn-import-to-table').addEventListener('click', () => {
+      const ta = $('import-content');
+      const selStart = ta.selectionStart ?? 0;
+      const selEnd = ta.selectionEnd ?? 0;
+      const hasSelection = selEnd > selStart;
+      const targetText = hasSelection ? ta.value.slice(selStart, selEnd) : ta.value;
+      const lines = targetText.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (lines.length < 2) {
+        showToast('請先貼上或反白選取至少兩行要轉成表格的文字。', 'warn');
+        return;
+      }
+      const colsStr = window.prompt('請輸入表格有幾欄（例如 4）：', '4');
+      const cols = Number(colsStr);
+      if (!Number.isInteger(cols) || cols < 2 || cols > 20) {
+        showToast('欄數必須為 2 到 20 的整數。', 'warn');
+        return;
+      }
+      const mdRows = [];
+      for (let i = 0; i < lines.length; i += cols) {
+        const chunk = lines.slice(i, i + cols);
+        while (chunk.length < cols) chunk.push('');
+        mdRows.push(`| ${chunk.join(' | ')} |`);
+        if (i === 0) {
+          mdRows.push(`| ${chunk.map(() => '---').join(' | ')} |`);
+        }
+      }
+      const result = mdRows.join('\n');
+      if (hasSelection) {
+        ta.value = ta.value.slice(0, selStart) + result + ta.value.slice(selEnd);
+      } else {
+        ta.value = result;
+      }
+      updateImportCounters();
+      showToast('已轉換為 Markdown 表格！', 'success');
+    });
+  }
   $('btn-import-submit').addEventListener('click', handleSaveNewArticle);
 
   // Bank View
@@ -3353,6 +3692,17 @@ function bindEvents() {
 
 function init() {
   bindEvents();
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+  window.addEventListener('online', () => {
+    if (state.user) syncPendingOfflineResults().catch(() => {});
+  });
+  window.addEventListener('offline', () => {
+    setSyncStatus('warn', '離線模式');
+    showToast('已進入離線模式，已快取的文章仍可正常練習與作答。', 'info');
+  });
 
   if (!CONFIG_READY) {
     $('auth-error').textContent = '尚未填入 FIREBASE_CONFIG：請開啟 app.js，將專案設定貼到檔案最上方後重新部署。';

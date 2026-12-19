@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRichBlocks } from '../richRender.js';
+import { parseRichBlocks, renderFormulaHtml } from '../richRender.js';
+
+test('renderFormulaHtml converts bare LaTeX fractions and symbols cleanly even offline', () => {
+  const html = renderFormulaHtml('\\frac{1}{2} \\times \\frac{1}{4} = \\frac{1}{8}');
+  assert.ok(html.includes('math-frac'));
+  assert.ok(html.includes('×'));
+  assert.ok(!html.includes('\\frac'));
+  assert.ok(!html.includes('\\times'));
+});
 
 test('parseRichBlocks parses Markdown table with exact cell offsets', () => {
   const content = [

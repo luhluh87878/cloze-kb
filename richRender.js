@@ -3,6 +3,18 @@
    保留原文精確字元索引 [start, end]，不破壞題庫與空格定位
    ========================================================= */
 
+let katexLib = (typeof window !== 'undefined' && window.katex) ? window.katex : null;
+if (typeof window !== 'undefined' && !katexLib) {
+  import('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.mjs')
+    .then((mod) => {
+      katexLib = mod.default || mod;
+      window.katex = katexLib;
+    })
+    .catch(() => {
+      // 離線時自動使用內建輕量公式備援渲染
+    });
+}
+
 const SEP_ROW_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
 
 function isPipeTableLine(line) {
@@ -135,22 +147,68 @@ export function parseRichBlocks(content) {
   return blocks;
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fallbackLatexToHtml(tex) {
+  let s = escapeHtml(tex);
+  s = s.replace(/\\text\{([^{}]*)\}/g, '$1');
+  s = s.replace(/\\(?:mathrm|textbf|mathbf)\{([^{}]*)\}/g, '$1');
+  // 支援 \frac{a}{b} 堆疊分數
+  for (let i = 0; i < 3; i++) {
+    s = s.replace(
+      /\\(?:frac|dfrac|tfrac)\{([^{}]*)\}\{([^{}]*)\}/g,
+      '<span class="math-frac"><span class="math-num">$1</span><span class="math-den">$2</span></span>'
+    );
+  }
+  s = s.replace(/\\times/g, '×')
+    .replace(/\\div/g, '÷')
+    .replace(/\\pm/g, '±')
+    .replace(/\\cdot/g, '·')
+    .replace(/\\sim/g, '~')
+    .replace(/\\approx/g, '≈')
+    .replace(/\\geq?/g, '≥')
+    .replace(/\\leq?/g, '≤')
+    .replace(/\\neq/g, '≠')
+    .replace(/\\implies/g, '⇒')
+    .replace(/\\iff/g, '⇔')
+    .replace(/\\(?:to|rightarrow)/g, '→')
+    .replace(/\\leftarrow/g, '←')
+    .replace(/\\Delta/g, 'Δ')
+    .replace(/\\alpha/g, 'α')
+    .replace(/\\beta/g, 'β')
+    .replace(/\\gamma/g, 'γ')
+    .replace(/\\%/g, '%')
+    .replace(/\\ /g, ' ')
+    .replace(/_\{([^{}]*)\}/g, '<sub>$1</sub>')
+    .replace(/\^\{([^{}]*)\}/g, '<sup>$1</sup>')
+    .replace(/_([A-Za-z0-9])/g, '<sub>$1</sub>')
+    .replace(/\^([A-Za-z0-9])/g, '<sup>$1</sup>');
+  return s;
+}
+
 /**
- * 嘗試使用 KaTeX 渲染單一公式字串（若未載入 KaTeX 或語法錯誤則安全降級）
+ * 嘗試使用 KaTeX 渲染單一公式字串（若未載入 KaTeX 或離線則使用輕量 HTML/Unicode 備援）
  */
 export function renderFormulaHtml(tex, displayMode = false) {
-  if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+  const k = katexLib || (typeof window !== 'undefined' ? window.katex : null);
+  if (k && typeof k.renderToString === 'function') {
     try {
-      return window.katex.renderToString(tex, {
+      return k.renderToString(tex, {
         displayMode,
         throwOnError: false,
         strict: false,
       });
     } catch {
-      return null;
+      return fallbackLatexToHtml(tex);
     }
   }
-  return null;
+  return fallbackLatexToHtml(tex);
 }
 
 const LATEX_CMD_RE = /\\(?:text|textbf|mathrm|mathbf|frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sim|approx|ge|geq|le|leq|neq|equiv|times|div|pm|mp|cdot|implies|iff|to|rightarrow|leftarrow|leftrightarrow|Delta|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|circ|degree)\b/;
