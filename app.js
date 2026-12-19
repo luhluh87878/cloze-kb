@@ -1834,11 +1834,11 @@ async function runBankTransaction(articleId, computeNextFn) {
 
     const nextBankPayload = encodeBankPayload(outcome.bank);
     if (utf8ByteLength(nextBankPayload) > LIMITS.BANK_PAYLOAD_BYTES) {
-      throw new Error('題庫容量超過 4,000 bytes 上限。');
+      throw new Error(`題庫容量超過 ${LIMITS.BANK_PAYLOAD_BYTES.toLocaleString()} bytes 上限。`);
     }
     const nextProgPayload = outcome.progress ? encodeProgressPayload(outcome.progress) : null;
     if (nextProgPayload && utf8ByteLength(nextProgPayload) > LIMITS.PROGRESS_PAYLOAD_BYTES) {
-      throw new Error('進度容量超過 3,200 bytes 上限。');
+      throw new Error(`進度容量超過 ${LIMITS.PROGRESS_PAYLOAD_BYTES.toLocaleString()} bytes 上限。`);
     }
 
     const nextRev = kSnap.exists() ? currentRev + 1 : 0;
@@ -3051,7 +3051,7 @@ async function handleSubmitPractice() {
 
       const progPayload = encodeProgressPayload(finalProgress);
       if (utf8ByteLength(progPayload) > LIMITS.PROGRESS_PAYLOAD_BYTES) {
-        throw new Error('進度文件超出 3,200 bytes 上限，請刪除部分題庫字句後再試。');
+        throw new Error(`進度文件超出 ${LIMITS.PROGRESS_PAYLOAD_BYTES.toLocaleString()} bytes 上限，請刪除部分題庫字句後再試。`);
       }
 
       const now = Date.now();

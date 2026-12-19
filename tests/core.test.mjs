@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  LIMITS,
   createEmptyProgress,
   encodeProgressPayload,
   decodeProgressPayload,
+  encodeBankPayload,
+  estimateWorstCaseProgressBytes,
+  utf8ByteLength,
   buildPracticeSnapshot,
   gradePracticeSession,
   settlePracticeResult,
@@ -255,4 +259,26 @@ test('10. v2 encode/decode round-trip preserves all response time metrics withou
   const encoded = encodeProgressPayload(progress);
   const decoded = decodeProgressPayload(encoded);
   assert.deepEqual(decoded, progress);
+});
+
+test('11. Bank and progress limits comfortably accommodate at least 60 distinct phrases and 150 occurrences', () => {
+  const phrases = Array.from({ length: 60 }, (_, i) => ({
+    id: i + 1,
+    text: `知識點詞彙_${i + 1}`,
+    type: 'concept',
+    importance: 2,
+    source: 'manual',
+  }));
+  const occurrences = Array.from({ length: 150 }, (_, i) => ({
+    id: i + 1,
+    phraseId: (i % 60) + 1,
+    start: i * 20,
+    end: i * 20 + 8,
+  }));
+  const bank = { nextPhraseId: 61, nextOccId: 151, phrases, occurrences };
+  const bankBytes = utf8ByteLength(encodeBankPayload(bank));
+  const worstProgBytes = estimateWorstCaseProgressBytes(bank);
+
+  assert.ok(bankBytes < LIMITS.BANK_PAYLOAD_BYTES, `bankBytes ${bankBytes} should be < ${LIMITS.BANK_PAYLOAD_BYTES}`);
+  assert.ok(worstProgBytes < LIMITS.PROGRESS_PAYLOAD_BYTES, `worstProgBytes ${worstProgBytes} should be < ${LIMITS.PROGRESS_PAYLOAD_BYTES}`);
 });

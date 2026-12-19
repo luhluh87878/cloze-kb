@@ -9,9 +9,9 @@ export const LIMITS = Object.freeze({
   TITLE_BYTES: 180,
   SUMMARY_BYTES: 240,
   BODY_BYTES: 11000,
-  BANK_PAYLOAD_BYTES: 4000,
-  PROGRESS_PAYLOAD_BYTES: 3200,
-  SESSION_SNAPSHOT_BYTES: 16000,
+  BANK_PAYLOAD_BYTES: 24000,
+  PROGRESS_PAYLOAD_BYTES: 24000,
+  SESSION_SNAPSHOT_BYTES: 32000,
   MAX_UPLOAD_FILE_BYTES: 10 * 1024 * 1024, // 10 MB
   MAX_BLANKS_PER_SESSION: 15,
   MIN_PDF_TEXT_CHARS: 10,
@@ -810,8 +810,8 @@ export function addPhraseToBank(content, currentBank, rawText, source = 'manual'
       ok: false,
       reason: cap.reason,
       message: cap.reason === 'capacity_bank'
-        ? `題庫已達 4,000 B 上限（加上此字句需 ${cap.bankBytes} B），請先刪除部分字句。`
-        : `已達最壞進度容量預估上限（3,200 B），無法再新增此字句。`,
+        ? `題庫已達 ${LIMITS.BANK_PAYLOAD_BYTES.toLocaleString()} B 上限（加上此字句需 ${cap.bankBytes} B），請先刪除部分字句。`
+        : `已達最壞進度容量預估上限（${LIMITS.PROGRESS_PAYLOAD_BYTES.toLocaleString()} B），無法再新增此字句。`,
     };
   }
 

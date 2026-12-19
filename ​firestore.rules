@@ -105,38 +105,38 @@ service cloud.firestore {
         allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
       }
 
-      // 5. 候選題庫緊湊快照（每篇 1 份，payload ≤ 4,000 bytes，單調遞增 bankRev）
+      // 5. 候選題庫緊湊快照（每篇 1 份，payload ≤ 24,000 bytes，單調遞增 bankRev）
       match /articleBanks/{articleId} {
         allow read: if isOwner(uid);
         allow create: if isOwner(uid)
           && articleIsActive(uid, articleId)
           && request.resource.data.payload is string
-          && request.resource.data.payload.size() <= 4000
+          && request.resource.data.payload.size() <= 24000
           && request.resource.data.bankRev is int
           && request.resource.data.bankRev == 0;
 
         allow update: if isOwner(uid)
           && articleIsActive(uid, articleId)
           && request.resource.data.payload is string
-          && request.resource.data.payload.size() <= 4000
+          && request.resource.data.payload.size() <= 24000
           && request.resource.data.bankRev is int
           && request.resource.data.bankRev > resource.data.bankRev;
 
         allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
       }
 
-      // 6. 概念熟悉度與位置曝光緊湊快照（每篇 1 份，payload ≤ 3,200 bytes）
+      // 6. 概念熟悉度與位置曝光緊湊快照（每篇 1 份，payload ≤ 24,000 bytes）
       match /articleProgress/{articleId} {
         allow read: if isOwner(uid);
         allow create: if isOwner(uid)
           && articleIsActive(uid, articleId)
           && request.resource.data.payload is string
-          && request.resource.data.payload.size() <= 3200;
+          && request.resource.data.payload.size() <= 24000;
 
         allow update: if isOwner(uid)
           && articleIsActive(uid, articleId)
           && request.resource.data.payload is string
-          && request.resource.data.payload.size() <= 3200;
+          && request.resource.data.payload.size() <= 24000;
 
         allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
       }
