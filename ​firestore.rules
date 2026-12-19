@@ -100,7 +100,8 @@ service cloud.firestore {
           && request.resource.data.content.size() >= 1
           && request.resource.data.content.size() <= 11000
           && request.resource.data.byteSize is int
-          && request.resource.data.byteSize == request.resource.data.content.size();
+          && request.resource.data.byteSize >= request.resource.data.content.size()
+          && request.resource.data.byteSize <= 11000;
         allow update: if false;
         allow delete: if isOwner(uid) && articleState(uid, articleId) == 'deleting';
       }
