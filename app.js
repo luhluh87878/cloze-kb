@@ -3231,6 +3231,31 @@ function bindEvents() {
   // Import Modal
   $('import-file-input').addEventListener('change', (e) => handleImportFileSelect(e.target.files?.[0]));
   $('import-content').addEventListener('input', updateImportCounters);
+  $('import-content').addEventListener('paste', (e) => {
+    const pasted = e.clipboardData?.getData('text/plain');
+    if (!pasted || !pasted.includes('\t')) return;
+    const lines = pasted.replace(/\r\n?/g, '\n').split('\n');
+    const tabLines = lines.filter((l) => l.includes('\t'));
+    if (tabLines.length >= 2) {
+      e.preventDefault();
+      const converted = lines.map((line, idx) => {
+        if (!line.includes('\t')) return line;
+        const cols = line.split('\t').map((c) => c.trim());
+        const mdRow = `| ${cols.join(' | ')} |`;
+        if (idx === 0) {
+          const sep = `| ${cols.map(() => '---').join(' | ')} |`;
+          return `${mdRow}\n${sep}`;
+        }
+        return mdRow;
+      }).join('\n');
+      const ta = $('import-content');
+      const s = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, s) + converted + ta.value.slice(end);
+      updateImportCounters();
+      showToast('已自動將貼上的表格轉換為 Markdown 表格格式', 'info');
+    }
+  });
   $('btn-import-unwrap').addEventListener('click', () => {
     $('import-content').value = unwrapHardLineBreaks($('import-content').value);
     updateImportCounters();

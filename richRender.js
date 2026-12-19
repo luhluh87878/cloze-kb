@@ -153,19 +153,78 @@ export function renderFormulaHtml(tex, displayMode = false) {
   return null;
 }
 
+const LATEX_CMD_RE = /\\(?:text|textbf|mathrm|mathbf|frac|dfrac|tfrac|sqrt|sum|prod|int|lim|sim|approx|ge|geq|le|leq|neq|equiv|times|div|pm|mp|cdot|implies|iff|to|rightarrow|leftarrow|leftrightarrow|Delta|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|circ|degree)\b/;
+
+function appendBareLatexOrText(container, text) {
+  if (!text) return;
+  if (!LATEX_CMD_RE.test(text)) {
+    container.appendChild(document.createTextNode(text));
+    return;
+  }
+
+  // 若整段為獨立公式（例如不含括號外 CJK 或含 \frac/\implies/= 等），直接以區塊公式渲染
+  const trimmed = text.trim();
+  const strippedTextCmd = trimmed.replace(/\\text\{[^{}]*\}/g, '');
+  const hasCjkOutsideText = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(strippedTextCmd);
+  if (!hasCjkOutsideText && (trimmed.includes('\\frac') || trimmed.includes('\\implies') || trimmed.includes('='))) {
+    const html = renderFormulaHtml(trimmed, true);
+    if (html) {
+      const div = document.createElement('div');
+      div.className = 'math-block';
+      div.innerHTML = html;
+      container.appendChild(div);
+      return;
+    }
+  }
+
+  // 混合中文字句時，擷取連續 ASCII/LaTeX 數學片段（保留 \text{...} 內中文）
+  const bareRe = /(?:\\text\{[^{}]*\}|[A-Za-z0-9_^{}()[\]=+\-*/.,%<>|\\ ])+/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = bareRe.exec(text)) !== null) {
+    const seg = m[0];
+    if (!LATEX_CMD_RE.test(seg)) continue;
+
+    // 修剪前後空白
+    const leadWs = seg.match(/^\s*/)[0].length;
+    const trailWs = seg.match(/\s*$/)[0].length;
+    const start = m.index + leadWs;
+    const end = m.index + seg.length - trailWs;
+    if (end <= start) continue;
+
+    if (start > lastIdx) {
+      container.appendChild(document.createTextNode(text.slice(lastIdx, start)));
+    }
+    const expr = text.slice(start, end);
+    const html = renderFormulaHtml(expr, false);
+    if (html) {
+      const span = document.createElement('span');
+      span.className = 'math-inline';
+      span.innerHTML = html;
+      container.appendChild(span);
+    } else {
+      container.appendChild(document.createTextNode(expr));
+    }
+    lastIdx = end;
+  }
+
+  if (lastIdx < text.length) {
+    container.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
 /**
- * 將純文字片段中的 $$...$$、\[...\]、\(...\)、$...$ 與 `code` 轉為 DOM 節點
+ * 將純文字片段中的 $$...$$、\[...\]、\(...\)、$...$、裸 LaTeX 與 `code` 轉為 DOM 節點
  */
 export function appendFormattedText(container, text) {
   if (!text) return;
-  // 依序比對：區塊公式 $$...$$、\[...\]，行內公式 \(...\)、$...$，以及行內程式碼 `...`
   const tokenRe = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)([^\$\n]+?)(?<!\s)\$|`([^`\n]+?)`)/g;
   let lastIdx = 0;
   let match;
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      container.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+      appendBareLatexOrText(container, text.slice(lastIdx, match.index));
     }
     const full = match[0];
 
@@ -224,7 +283,7 @@ export function appendFormattedText(container, text) {
   }
 
   if (lastIdx < text.length) {
-    container.appendChild(document.createTextNode(text.slice(lastIdx)));
+    appendBareLatexOrText(container, text.slice(lastIdx));
   }
 }
 
