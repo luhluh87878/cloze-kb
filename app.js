@@ -1723,7 +1723,7 @@ function renderBankView() {
   $('bank-article-meta').textContent = `分類：${getCategoryPath(art.categoryId)}・CJK ${art.cjkCount || 0} 字・空白分隔 ${art.wordCount || 0} 詞・${art.byteSize || 0} B`;
   const hasOccs = state.bank.data.occurrences.length > 0;
   $('btn-bank-practice').disabled = !hasOccs;
-  $('btn-bank-practice').classList.toggle('hidden', !hasOccs);
+  $('btn-bank-practice').classList.remove('hidden');
 
   // 容量預檢條
   const bankBytes = utf8ByteLength(encodeBankPayload(state.bank.data));
@@ -3610,7 +3610,10 @@ function bindEvents() {
 
   // Bank View
   $('btn-bank-back').addEventListener('click', () => switchView('library'));
-  $('btn-bank-practice').addEventListener('click', () => startPractice({ scopeType: 'article', articleId: state.bank.articleId }));
+  $('btn-bank-practice').addEventListener('click', () => {
+    showToast('已完成文章與題庫建立！', 'success');
+    switchView('library');
+  });
   $('btn-ai-copy-prompt').addEventListener('click', handleCopyAiPrompt);
   $('btn-ai-byok-run').addEventListener('click', handleRunAutoAi);
   $('btn-ai-import-json').addEventListener('click', handleImportAiJson);
