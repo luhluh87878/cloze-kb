@@ -987,6 +987,72 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.rich-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 14px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.rich-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+  line-height: 1.7;
+  white-space: normal;
+}
+
+.rich-table th,
+.rich-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.rich-table th:last-child,
+.rich-table td:last-child {
+  border-right: none;
+}
+
+.rich-table tr:last-child td {
+  border-bottom: none;
+}
+
+.rich-table thead th {
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-weight: 700;
+  border-bottom: 1.5px solid var(--border-strong);
+}
+
+.math-block {
+  margin: 12px 0;
+  padding: 10px 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  text-align: center;
+}
+
+.math-inline {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0 2px;
+}
+
+.inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
 .occ-mark {
   background: #fef08a;
   color: var(--ink);

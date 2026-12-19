@@ -66,6 +66,10 @@ import {
   settlePracticeResult,
   getPhraseKindLabel,
 } from './core.js';
+import {
+  renderRichContent,
+  appendFormattedText,
+} from './richRender.js';
 
 // ==================== 0. Firebase 設定（請填入你的專案設定） ====================
 // 若 Firebase Console 提供的 CDN 版本與上方 10.14.1 不同，可同步調整 import URL 版號
@@ -1549,32 +1553,24 @@ function renderBankView() {
   $('progress-cap-text').textContent = `${worstProgBytes.toLocaleString()} / ${LIMITS.PROGRESS_PAYLOAD_BYTES.toLocaleString()} B`;
   setProgressBar($('progress-cap-bar'), worstProgBytes, LIMITS.PROGRESS_PAYLOAD_BYTES);
 
-  // 原文預覽標亮
+  // 原文預覽標亮（支援表格、公式與特殊字元）
   const preview = $('bank-content-preview');
   clearNode(preview);
   const content = state.bank.content;
   const occs = [...state.bank.data.occurrences].sort((a, b) => a.start - b.start);
-  let cursor = 0;
-  for (const o of occs) {
-    if (o.start < cursor || o.end > content.length) continue;
-    if (o.start > cursor) {
-      preview.appendChild(document.createTextNode(content.slice(cursor, o.start)));
-    }
+  renderRichContent(preview, content, occs, (o) => {
     const isSel = state.bank.selectedPhraseId === o.phraseId;
-    preview.appendChild(el('mark', {
+    const mark = el('mark', {
       className: `occ-mark ${isSel ? 'occ-highlight' : ''}`,
-      textContent: content.slice(o.start, o.end),
       title: '點擊檢視此候選字句',
       onclick: () => {
         state.bank.selectedPhraseId = (state.bank.selectedPhraseId === o.phraseId) ? null : o.phraseId;
         renderBankView();
       },
-    }));
-    cursor = o.end;
-  }
-  if (cursor < content.length) {
-    preview.appendChild(document.createTextNode(content.slice(cursor)));
-  }
+    });
+    appendFormattedText(mark, content.slice(o.start, o.end));
+    return mark;
+  });
 
   // 候選字句清單
   const phrases = state.bank.data.phrases;
@@ -2353,36 +2349,11 @@ function buildPracticeDOM() {
   clearNode(body);
   p.slotNodes = new Map();
 
-  const paras = splitIntoParagraphs(p.content);
-  const paraQuestions = paras.map((para) => qs.filter((q) => q.start >= para.start && q.end <= para.end));
-  const showFlags = paras.map((_, idx) => {
-    if (p.viewMode === 'full') return true;
-    return paraQuestions[idx].length > 0
-      || (idx > 0 && paraQuestions[idx - 1].length > 0)
-      || (idx + 1 < paras.length && paraQuestions[idx + 1].length > 0);
-  });
-
-  let omittedBefore = false;
-  for (let i = 0; i < paras.length; i++) {
-    if (!showFlags[i]) {
-      if (!omittedBefore) {
-        body.appendChild(el('p', { className: 'prose-para para-ellipsis', textContent: '⋯' }));
-        omittedBefore = true;
-      }
-      continue;
-    }
-    omittedBefore = false;
-    const para = paras[i];
-    const pQs = paraQuestions[i];
-    const isContextOnly = p.viewMode === 'focus' && pQs.length === 0;
-    const pEl = el('p', { className: `prose-para ${isContextOnly ? 'para-context' : ''}` });
-
-    let cursor = para.start;
-    for (const q of pQs) {
-      if (q.start > cursor) {
-        pEl.appendChild(document.createTextNode(p.content.slice(cursor, q.start)));
-      }
-
+  renderRichContent(
+    body,
+    p.content,
+    qs,
+    (q) => {
       const slotNode = el('span', {
         className: 'cloze-slot',
         tabIndex: 0,
@@ -2409,16 +2380,12 @@ function buildPracticeDOM() {
       });
 
       p.slotNodes.set(q.slotIndex, slotNode);
-      pEl.appendChild(slotNode);
-      cursor = q.end;
-    }
-    if (cursor < para.end) {
-      pEl.appendChild(document.createTextNode(p.content.slice(cursor, para.end)));
-    }
-    body.appendChild(pEl);
-  }
+      return slotNode;
+    },
+    { focusQuestions: qs, viewMode: p.viewMode }
+  );
 
-  // 建立底部答案區晶片（僅重建一次）
+  // 建立底部答案區晶片（僅重建一次，支援公式與特殊字元）
   const bankEl = $('answer-bank');
   clearNode(bankEl);
   p.chipNodes = new Map();
@@ -2429,8 +2396,8 @@ function buildPracticeDOM() {
       type: 'button',
       className: 'answer-chip',
       dataset: { tokenId: opt.optionTokenId },
-      textContent: opt.text,
     });
+    appendFormattedText(chip, opt.text);
     chip.addEventListener('click', () => handleChipClick(opt.optionTokenId));
     chip.addEventListener('pointerdown', (e) => beginPointerDrag(e, { type: 'chip', tokenId: opt.optionTokenId, text: opt.text }));
     p.chipNodes.set(opt.optionTokenId, chip);
@@ -2481,9 +2448,12 @@ function renderPracticeView(forceRebuild = false) {
     const expectedText = opt ? opt.text : String(q.slotIndex + 1);
     const childClass = opt ? 'cloze-slot-text' : 'cloze-num';
     const curChild = slotNode.firstElementChild;
-    if (!curChild || curChild.className !== childClass || curChild.textContent !== expectedText) {
+    if (!curChild || curChild.className !== childClass || curChild.dataset.raw !== expectedText) {
       clearNode(slotNode);
-      slotNode.appendChild(el('span', { className: childClass, textContent: expectedText }));
+      const inner = el('span', { className: childClass, dataset: { raw: expectedText } });
+      if (opt) appendFormattedText(inner, expectedText);
+      else inner.textContent = expectedText;
+      slotNode.appendChild(inner);
     }
   }
 
@@ -2913,33 +2883,30 @@ function renderResultView(graded, content, progress, articleId, scopeType, scope
     }
   };
 
-  // 完整文章保留，空格處以顏色＋文字／圖示雙重標示
+  // 完整文章保留，空格處以顏色＋文字／圖示雙重標示（支援表格與公式）
   const bodyEl = $('result-body');
   clearNode(bodyEl);
   const items = [...graded.items].sort((a, b) => a.start - b.start);
-  let cursor = 0;
 
-  for (const item of items) {
-    if (item.start > cursor) {
-      bodyEl.appendChild(document.createTextNode(content.slice(cursor, item.start)));
-    }
+  renderRichContent(bodyEl, content, items, (item) => {
     if (item.isCorrect) {
-      bodyEl.appendChild(el('span', { className: 'graded-mark graded-correct' }, [
-        el('span', { textContent: item.expectedText }),
+      const expSpan = el('span');
+      appendFormattedText(expSpan, item.expectedText);
+      return el('span', { className: 'graded-mark graded-correct' }, [
+        expSpan,
         el('span', { className: 'graded-tag', textContent: ' ✓' }),
-      ]));
-    } else {
-      bodyEl.appendChild(el('span', { className: 'graded-mark graded-wrong' }, [
-        el('span', { className: 'graded-user-ans', textContent: item.chosenText || '（未填）' }),
-        el('span', { className: 'graded-tag', textContent: ' ✕ 正確：' }),
-        el('span', { className: 'graded-correction', textContent: item.expectedText }),
-      ]));
+      ]);
     }
-    cursor = item.end;
-  }
-  if (cursor < content.length) {
-    bodyEl.appendChild(document.createTextNode(content.slice(cursor)));
-  }
+    const userSpan = el('span', { className: 'graded-user-ans' });
+    appendFormattedText(userSpan, item.chosenText || '（未填）');
+    const corrSpan = el('span', { className: 'graded-correction' });
+    appendFormattedText(corrSpan, item.expectedText);
+    return el('span', { className: 'graded-mark graded-wrong' }, [
+      userSpan,
+      el('span', { className: 'graded-tag', textContent: ' ✕ 正確：' }),
+      corrSpan,
+    ]);
+  });
 
   // 錯誤知識點展開詳情
   const wrongCard = $('result-wrong-card');
