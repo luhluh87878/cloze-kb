@@ -1047,11 +1047,12 @@ textarea {
 }
 
 .math-block {
+  position: relative;
   width: 100%;
   max-width: 100%;
   min-width: 0;
   margin: 12px 0;
-  padding: 10px 14px;
+  padding: 10px 12px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -1064,17 +1065,31 @@ textarea {
 .math-block .katex-display {
   margin: 0;
   max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
+}
+
+.math-block .katex-display > .katex {
+  white-space: normal;
+  font-size: 1.05em;
+  line-height: 2.1;
 }
 
 .math-inline {
-  display: inline-block;
-  vertical-align: middle;
-  max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
+  position: relative;
+  display: inline;
   margin: 0 2px;
+}
+
+.math-inline .katex {
+  white-space: normal;
+  font-size: 1.02em;
+}
+
+.katex {
+  position: relative;
+}
+
+.katex-mathml {
+  display: none !important;
 }
 
 .inline-code {

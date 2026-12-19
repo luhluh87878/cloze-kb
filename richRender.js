@@ -201,6 +201,7 @@ export function renderFormulaHtml(tex, displayMode = false) {
     try {
       return k.renderToString(tex, {
         displayMode,
+        output: 'html',
         throwOnError: false,
         strict: false,
       });

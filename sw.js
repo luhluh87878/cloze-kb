@@ -1,8 +1,8 @@
-const CACHE_NAME = 'cloze-kb-shell-v3';
+const CACHE_NAME = 'cloze-kb-shell-v4';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=3',
+  './styles.css?v=4',
   './app.js',
   './core.js',
   './richRender.js',
@@ -31,9 +31,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for app shell so online updates appear immediately, falling back to cache offline
+  // Network-first (bypassing stale HTTP cache) with offline fallback
   event.respondWith(
-    fetch(req)
+    fetch(req, { cache: 'no-cache' })
       .then((res) => {
         if (res && res.status === 200) {
           const copy = res.clone();
