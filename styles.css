@@ -998,11 +998,16 @@ textarea {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .rich-table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   margin: 14px 0;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
@@ -1042,18 +1047,33 @@ textarea {
 }
 
 .math-block {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   margin: 12px 0;
   padding: 10px 14px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
   text-align: center;
+}
+
+.math-block .katex-display {
+  margin: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .math-inline {
   display: inline-block;
   vertical-align: middle;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
   margin: 0 2px;
 }
 
@@ -1196,13 +1216,19 @@ textarea {
   font-size: 1.05rem;
   line-height: 2.25;
   white-space: normal;
-  max-width: 78ch;
+  width: 100%;
+  max-width: min(78ch, 100%);
+  min-width: 0;
   margin: 0 auto;
+  overflow-x: hidden;
 }
 
 .prose-para {
   margin: 0 0 14px;
   white-space: pre-wrap;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .prose-para:last-child {
   margin-bottom: 0;
@@ -1598,7 +1624,7 @@ textarea {
 /* ---------- 響應式：平板與手機 ---------- */
 @media (max-width: 960px) {
   .library-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .category-panel {
     position: static;
@@ -1609,14 +1635,14 @@ textarea {
   .bank-layout,
   .bank-tools-grid,
   .entry-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 @media (max-width: 720px) {
   .topbar {
     flex-wrap: wrap;
-    padding: 8px 12px;
+    padding: max(8px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
     gap: 8px;
   }
   .topbar-left { order: 1; }
@@ -1640,7 +1666,7 @@ textarea {
   .grid-2,
   .capacity-row,
   .search-toolbar {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .cat-actions {
