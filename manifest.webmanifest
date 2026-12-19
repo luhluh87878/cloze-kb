@@ -1,0 +1,10 @@
+{
+  "name": "Cloze KB 知識庫挖空複習",
+  "short_name": "Cloze KB",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fafafa",
+  "theme_color": "#18181b",
+  "icons": []
+}
