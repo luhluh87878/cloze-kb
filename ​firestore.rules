@@ -147,7 +147,7 @@ service cloud.firestore {
         allow create: if isOwner(uid)
           && isNonEmptyString(request.resource.data.articleId, 128)
           && articleIsActive(uid, request.resource.data.articleId)
-          && request.resource.data.scopeType in ['all', 'category', 'article']
+          && request.resource.data.scopeType in ['all', 'category', 'collection', 'article']
           && request.resource.data.status == 'in_progress'
           && request.resource.data.revision is int
           && request.resource.data.revision == 0

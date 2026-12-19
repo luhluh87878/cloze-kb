@@ -1540,3 +1540,34 @@ export function getPhraseKindLabel(kind) {
   };
   return map[kind] || '概念';
 }
+
+// ---------- 12. 自訂主題分類（跨分類合輯） ----------
+
+export function validateCollectionName(raw) {
+  const name = String(raw || '').trim();
+  if (!name) return { ok: false, message: '自訂分類名稱不可為空白。' };
+  if (utf8ByteLength(name) > 90) return { ok: false, message: '自訂分類名稱過長（上限 90 bytes）。' };
+  return { ok: true, name };
+}
+
+export function hasDuplicateCollectionName(collections, name, excludeId = null) {
+  const target = String(name || '').trim().toLowerCase();
+  return Object.values(collections || {}).some(
+    (col) => col && col.id !== excludeId && String(col.name || '').trim().toLowerCase() === target,
+  );
+}
+
+export function getCollectionArticles(collections, collectionId, articles) {
+  const col = collections?.[collectionId];
+  if (!col || !Array.isArray(col.articleIds) || col.articleIds.length === 0) return [];
+  const idSet = new Set(col.articleIds);
+  return (articles || []).filter((a) => idSet.has(a.id));
+}
+
+export function getCollectionsForArticle(collections, articleId) {
+  if (!articleId) return [];
+  return Object.values(collections || {})
+    .filter((col) => col && Array.isArray(col.articleIds) && col.articleIds.includes(articleId))
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant'));
+}
+

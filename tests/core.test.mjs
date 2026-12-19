@@ -12,6 +12,10 @@ import {
   gradePracticeSession,
   settlePracticeResult,
   sanitizeResponseMs,
+  validateCollectionName,
+  hasDuplicateCollectionName,
+  getCollectionArticles,
+  getCollectionsForArticle,
 } from '../core.js';
 
 function makeFixture() {
@@ -282,3 +286,42 @@ test('11. Bank and progress limits comfortably accommodate at least 60 distinct 
   assert.ok(bankBytes < LIMITS.BANK_PAYLOAD_BYTES, `bankBytes ${bankBytes} should be < ${LIMITS.BANK_PAYLOAD_BYTES}`);
   assert.ok(worstProgBytes < LIMITS.PROGRESS_PAYLOAD_BYTES, `worstProgBytes ${worstProgBytes} should be < ${LIMITS.PROGRESS_PAYLOAD_BYTES}`);
 });
+
+test('12. Custom collection name validation and case-insensitive duplicate detection', () => {
+  assert.equal(validateCollectionName('   ').ok, false);
+  assert.equal(validateCollectionName('英文').ok, true);
+  assert.equal(validateCollectionName(' 英文 ').name, '英文');
+  assert.equal(validateCollectionName('a'.repeat(91)).ok, false);
+
+  const cols = {
+    c1: { id: 'c1', name: '英文', articleIds: [] },
+    c2: { id: 'c2', name: 'English', articleIds: [] },
+  };
+  assert.equal(hasDuplicateCollectionName(cols, '英文'), true);
+  assert.equal(hasDuplicateCollectionName(cols, 'english'), true);
+  assert.equal(hasDuplicateCollectionName(cols, '英文', 'c1'), false);
+  assert.equal(hasDuplicateCollectionName(cols, '物理'), false);
+});
+
+test('13. Custom collections group articles across different tree categories and support multi-membership', () => {
+  const articles = [
+    { id: 'art_g3_en', title: '高三英文模考', categoryId: 'cat_g3_en', status: 'ready' },
+    { id: 'art_gsat_en', title: '學測英文必考', categoryId: 'cat_gsat_en', status: 'ready' },
+    { id: 'art_g3_bio', title: '高三生物細胞', categoryId: 'cat_g3_bio', status: 'ready' },
+  ];
+  const collections = {
+    col_en: { id: 'col_en', name: '英文', articleIds: ['art_g3_en', 'art_gsat_en', 'deleted_art_id'] },
+    col_exam: { id: 'col_exam', name: '考前衝刺', articleIds: ['art_gsat_en', 'art_g3_bio'] },
+  };
+
+  const enArticles = getCollectionArticles(collections, 'col_en', articles);
+  assert.deepEqual(enArticles.map((a) => a.id), ['art_g3_en', 'art_gsat_en']);
+
+  const gsatCollections = getCollectionsForArticle(collections, 'art_gsat_en');
+  assert.deepEqual(gsatCollections.map((c) => c.id).sort(), ['col_en', 'col_exam']);
+
+  // Original categoryId remains untouched
+  assert.equal(articles[0].categoryId, 'cat_g3_en');
+  assert.equal(articles[1].categoryId, 'cat_gsat_en');
+});
+

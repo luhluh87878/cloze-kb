@@ -11,7 +11,7 @@
   <title>個人知識庫與隨機挖空複習平台</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <!-- 全域訊息提示 -->
@@ -159,10 +159,20 @@
           <aside class="card category-panel">
             <div class="card-header">
               <h3>分類樹</h3>
-              <button id="btn-cat-add-root" type="button" class="btn btn-sm btn-outline">＋</button>
+              <button id="btn-cat-add-root" type="button" class="btn btn-sm btn-outline" title="新增頂層分類">＋</button>
             </div>
             <div id="category-tree-list" class="cat-tree"></div>
-            <div class="cat-panel-footer">
+
+            <div class="cat-section-divider"></div>
+            <div class="card-header cat-sub-header">
+              <h3>自訂分類</h3>
+              <button id="btn-col-add" type="button" class="btn btn-sm btn-outline" title="新增獨立自訂分類">＋</button>
+            </div>
+            <p class="hint small cat-sub-hint">可跨原分類把不同文章收錄至同一獨立主題，不影響原分類。</p>
+            <div id="collection-list" class="cat-tree cat-tree-sub"></div>
+
+            <div class="cat-panel-footer stack-xs">
+              <button id="btn-col-manage-articles" type="button" class="btn btn-sm btn-outline btn-block hidden">管理此自訂分類文章</button>
               <button id="btn-cat-practice-selected" type="button" class="btn btn-sm btn-primary btn-block" disabled>練習此分類（含子分類）</button>
             </div>
           </aside>
@@ -284,6 +294,13 @@
             <p class="muted">包含所選分類及其底下所有子分類的文章。</p>
             <select id="entry-category-select" aria-label="選擇練習分類"></select>
             <button id="btn-entry-category" type="button" class="btn btn-primary btn-block">練習此分類</button>
+          </div>
+
+          <div class="card entry-card">
+            <h3>指定自訂分類隨機練習</h3>
+            <p class="muted">跨分類合輯：從你建立的自訂分類中隨機抽選文章。</p>
+            <select id="entry-collection-select" aria-label="選擇自訂分類"></select>
+            <button id="btn-entry-collection" type="button" class="btn btn-primary btn-block">練習此自訂分類</button>
           </div>
 
           <div class="card entry-card">
@@ -497,6 +514,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

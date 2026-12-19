@@ -65,6 +65,10 @@ import {
   computeConceptSummary,
   settlePracticeResult,
   getPhraseKindLabel,
+  validateCollectionName,
+  hasDuplicateCollectionName,
+  getCollectionArticles,
+  getCollectionsForArticle,
 } from './core.js';
 import {
   renderRichContent,
@@ -109,8 +113,10 @@ const state = {
   activeView: 'dashboard',
   categoryNodes: {}, // { [id]: { id, name, parentId } }
   categoryRev: 0,
+  customCollections: {}, // { [id]: { id, name, articleIds: string[], createdAt, updatedAt } }
   articles: [], // articleMeta 陣列（不含 deleting）
   selectedCategoryId: CAT_ALL,
+  selectedCollectionId: null,
   searchQuery: '',
   searchStatus: 'all',
   sortBy: 'recent_created',
@@ -308,6 +314,7 @@ function uid() {
   return state.user ? state.user.uid : null;
 }
 function catTreeRef(u = uid()) { return doc(db, 'users', u, 'categoryTree', 'main'); }
+function settingsRef(u = uid()) { return doc(db, 'users', u, 'settings', 'main'); }
 function metaCol(u = uid()) { return collection(db, 'users', u, 'articleMeta'); }
 function metaRef(id, u = uid()) { return doc(db, 'users', u, 'articleMeta', id); }
 function bodyRef(id, u = uid()) { return doc(db, 'users', u, 'articleBodies', id); }
@@ -379,6 +386,7 @@ function saveOfflineWorkspaceMeta(u = uid()) {
     localStorage.setItem(`cloze_kb_offline_meta_${u}`, JSON.stringify({
       categoryNodes: state.categoryNodes,
       categoryRev: state.categoryRev,
+      customCollections: state.customCollections,
       articles: state.articles,
       savedAt: Date.now(),
     }));
@@ -590,7 +598,7 @@ function switchView(viewName) {
   });
 
   if (viewName === 'dashboard') renderDashboard();
-  else if (viewName === 'library') { renderCategoryTree(); renderArticleList(); }
+  else if (viewName === 'library') { renderCategoryTree(); renderCollectionList(); renderArticleList(); }
   else if (viewName === 'bank') { checkAiServiceStatus(); }
   else if (viewName === 'practice-entry') renderPracticeEntry();
   else if (viewName === 'practice') { resumePracticeTimer(); updateAnswerBarPadding(); }
@@ -608,8 +616,11 @@ async function loadWorkspace() {
     setSyncStatus('warn', '同步中');
     await syncPendingOfflineResults();
 
-    // 1. 載入分類樹（1 次讀取）
-    const treeSnap = await getDoc(catTreeRef());
+    // 1. 平行載入分類樹與使用者設定（含自訂分類）
+    const [treeSnap, settingsSnap] = await Promise.all([
+      getDoc(catTreeRef()),
+      getDoc(settingsRef()),
+    ]);
     if (treeSnap.exists()) {
       const data = treeSnap.data();
       state.categoryNodes = (data.nodes && typeof data.nodes === 'object') ? data.nodes : {};
@@ -617,6 +628,14 @@ async function loadWorkspace() {
     } else {
       state.categoryNodes = {};
       state.categoryRev = 0;
+    }
+    if (settingsSnap.exists()) {
+      const sData = settingsSnap.data();
+      state.customCollections = (sData.customCollections && typeof sData.customCollections === 'object')
+        ? sData.customCollections
+        : {};
+    } else {
+      state.customCollections = {};
     }
 
     // 2. 載入輕量文章主表
@@ -666,6 +685,7 @@ async function loadWorkspace() {
 
     renderDashboard();
     renderCategoryTree();
+    renderCollectionList();
     renderArticleList();
     renderPracticeEntry();
   } catch (err) {
@@ -673,11 +693,13 @@ async function loadWorkspace() {
     if (cached && Array.isArray(cached.articles)) {
       state.categoryNodes = cached.categoryNodes || {};
       state.categoryRev = cached.categoryRev || 0;
+      state.customCollections = cached.customCollections || {};
       state.articles = cached.articles;
       setSyncStatus('warn', '離線模式');
       showToast('目前已切換至離線模式，可正常瀏覽知識庫與進行離線練習。', 'warn', 4500);
       renderDashboard();
       renderCategoryTree();
+      renderCollectionList();
       renderArticleList();
       renderPracticeEntry();
     } else {
@@ -821,6 +843,12 @@ function renderDashboard() {
   if (uncatBucket.length > 0) {
     rows.push({ label: '未分類', bucket: uncatBucket });
   }
+  const sortedCols = Object.values(state.customCollections || {})
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant'));
+  for (const col of sortedCols) {
+    const colBucket = getCollectionArticles(state.customCollections, col.id, arts);
+    rows.push({ label: `[自訂] ${col.name}`, bucket: colBucket });
+  }
 
   if (rows.length === 0) {
     tbody.appendChild(el('tr', {}, [
@@ -856,16 +884,38 @@ function countArticlesInSubtree(catId) {
   return state.articles.filter((a) => a.categoryId && desc.has(a.categoryId)).length;
 }
 
+function updateLibraryPanelFooter() {
+  const btnCatPrac = $('btn-cat-practice-selected');
+  const btnManageCol = $('btn-col-manage-articles');
+  if (!btnCatPrac) return;
+
+  const activeCol = state.selectedCollectionId ? state.customCollections[state.selectedCollectionId] : null;
+  if (activeCol) {
+    btnCatPrac.disabled = false;
+    btnCatPrac.textContent = `練習自訂分類「${activeCol.name}」`;
+    if (btnManageCol) btnManageCol.classList.remove('hidden');
+    return;
+  }
+
+  if (btnManageCol) btnManageCol.classList.add('hidden');
+  btnCatPrac.textContent = '練習此分類（含子分類）';
+  const isRealCat = state.selectedCategoryId !== CAT_ALL && state.selectedCategoryId !== CAT_UNCATEGORIZED;
+  btnCatPrac.disabled = !isRealCat;
+}
+
 function renderCategoryTree() {
   const container = $('category-tree-list');
   clearNode(container);
 
   const makeRow = (id, label, count, actions = []) => {
+    const isActive = !state.selectedCollectionId && state.selectedCategoryId === id;
     const row = el('div', {
-      className: `cat-row ${state.selectedCategoryId === id ? 'active' : ''}`,
+      className: `cat-row ${isActive ? 'active' : ''}`,
       onclick: () => {
+        state.selectedCollectionId = null;
         state.selectedCategoryId = id;
         renderCategoryTree();
+        renderCollectionList();
         renderArticleList();
       },
     }, [
@@ -932,10 +982,7 @@ function renderCategoryTree() {
     return frag;
   };
   container.appendChild(buildBranch(null));
-
-  const btnCatPrac = $('btn-cat-practice-selected');
-  const isRealCat = state.selectedCategoryId !== CAT_ALL && state.selectedCategoryId !== CAT_UNCATEGORIZED;
-  btnCatPrac.disabled = !isRealCat;
+  updateLibraryPanelFooter();
 }
 
 function buildCategorySelectOptions(selectEl, { includeRootLabel = null, excludeIds = new Set(), selectedId = null } = {}) {
@@ -1170,8 +1217,450 @@ async function handleDeleteCategory(catId) {
   }
 }
 
+// ==================== 8.5 自訂分類（跨分類合輯） ====================
+async function mutateCustomCollections(mutator) {
+  await runTransaction(db, async (tx) => {
+    const ref = settingsRef();
+    const snap = await tx.get(ref);
+    const current = (snap.exists() && snap.data().customCollections && typeof snap.data().customCollections === 'object')
+      ? JSON.parse(JSON.stringify(snap.data().customCollections))
+      : {};
+    const next = mutator(current);
+    tx.set(ref, { customCollections: next, updatedAt: Date.now() }, { merge: true });
+    state.customCollections = next;
+  });
+  saveOfflineWorkspaceMeta();
+}
+
+function renderCollectionList() {
+  const container = $('collection-list');
+  if (!container) return;
+  clearNode(container);
+
+  const list = Object.values(state.customCollections || {})
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant'));
+
+  if (list.length === 0) {
+    container.appendChild(el('div', {
+      className: 'cat-empty-hint',
+      textContent: '尚未建立自訂分類，點右上角「＋」新增。',
+    }));
+    updateLibraryPanelFooter();
+    return;
+  }
+
+  for (const col of list) {
+    const count = getCollectionArticles(state.customCollections, col.id, state.articles).length;
+    const isActive = state.selectedCollectionId === col.id;
+    const actions = [
+      el('button', {
+        type: 'button',
+        className: 'btn-icon',
+        title: '管理收錄文章',
+        textContent: '＋',
+        onclick: (e) => { e.stopPropagation(); openManageCollectionArticlesModal(col.id); },
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn-icon',
+        title: '重新命名自訂分類',
+        textContent: '✎',
+        onclick: (e) => { e.stopPropagation(); openRenameCollectionModal(col.id); },
+      }),
+      el('button', {
+        type: 'button',
+        className: 'btn-icon',
+        title: '刪除自訂分類（不刪文章）',
+        textContent: '🗑',
+        onclick: (e) => { e.stopPropagation(); handleDeleteCollection(col.id); },
+      }),
+    ];
+
+    container.appendChild(el('div', {
+      className: `cat-row ${isActive ? 'active' : ''}`,
+      onclick: () => {
+        state.selectedCollectionId = col.id;
+        renderCategoryTree();
+        renderCollectionList();
+        renderArticleList();
+      },
+    }, [
+      el('div', { className: 'cat-label-wrap' }, [
+        el('span', { className: 'cat-name', textContent: `# ${col.name}` }),
+        el('span', { className: 'cat-count', textContent: String(count) }),
+      ]),
+      el('div', { className: 'cat-actions' }, actions),
+    ]));
+  }
+  updateLibraryPanelFooter();
+}
+
+function buildArticlePickerWidget(initialSelectedIds = []) {
+  const selected = new Set(initialSelectedIds);
+  const searchInput = el('input', {
+    type: 'search',
+    placeholder: '搜尋文章標題或原分類（例如：英文、高三、學測）...',
+  });
+  const countHint = el('p', { className: 'hint small' });
+  const listWrap = el('div', { className: 'picker-list' });
+
+  const updateCount = () => {
+    countHint.textContent = `已勾選 ${selected.size} 篇文章（不影響原本所屬的樹狀分類）`;
+  };
+
+  const renderRows = () => {
+    clearNode(listWrap);
+    const q = searchInput.value.trim().toLowerCase();
+    const sortedArts = [...state.articles].sort((a, b) => {
+      const aSel = selected.has(a.id) ? 0 : 1;
+      const bSel = selected.has(b.id) ? 0 : 1;
+      if (aSel !== bSel) return aSel - bSel;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+    const matched = sortedArts.filter((a) => {
+      if (!q) return true;
+      const catPath = getCategoryPath(a.categoryId).toLowerCase();
+      return (a.title || '').toLowerCase().includes(q) || catPath.includes(q);
+    });
+
+    if (matched.length === 0) {
+      listWrap.appendChild(el('div', {
+        className: 'cat-empty-hint',
+        textContent: state.articles.length === 0 ? '知識庫目前尚無文章，之後可隨時再加入。' : '找不到符合關鍵字的文章。',
+      }));
+      return;
+    }
+
+    for (const art of matched) {
+      const cb = el('input', { type: 'checkbox' });
+      cb.checked = selected.has(art.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(art.id);
+        else selected.delete(art.id);
+        updateCount();
+      });
+      const catPath = getCategoryPath(art.categoryId);
+      const statusText = art.status === 'ready' ? '可練習' : '待建題庫';
+      listWrap.appendChild(el('label', { className: 'picker-row' }, [
+        cb,
+        el('div', { className: 'picker-row-info' }, [
+          el('span', { className: 'picker-row-title', textContent: art.title }),
+          el('span', { className: 'picker-row-sub', textContent: `原分類：${catPath}・${statusText}` }),
+        ]),
+      ]));
+    }
+  };
+
+  searchInput.addEventListener('input', renderRows);
+  updateCount();
+  renderRows();
+
+  return {
+    node: el('div', { className: 'stack-xs' }, [searchInput, countHint, listWrap]),
+    getSelectedIds: () => Array.from(selected),
+  };
+}
+
+function openAddCollectionModal() {
+  const input = el('input', { type: 'text', maxlength: '60', placeholder: '例如：英文、考前總複習、易錯必背' });
+  const errEl = el('p', { className: 'error-text hidden' });
+  const picker = buildArticlePickerWidget([]);
+
+  const submit = async () => {
+    errEl.classList.add('hidden');
+    const check = validateCollectionName(input.value);
+    if (!check.ok) {
+      errEl.textContent = check.message;
+      errEl.classList.remove('hidden');
+      return;
+    }
+    try {
+      let createdId = null;
+      const pickedIds = picker.getSelectedIds();
+      await mutateCustomCollections((cols) => {
+        if (hasDuplicateCollectionName(cols, check.name)) {
+          throw new Error('已存在相同名稱的自訂分類。');
+        }
+        createdId = genId('col');
+        const now = Date.now();
+        cols[createdId] = {
+          id: createdId,
+          name: check.name,
+          articleIds: pickedIds,
+          createdAt: now,
+          updatedAt: now,
+        };
+        return cols;
+      });
+      state.selectedCollectionId = createdId;
+      closeModal('modal-generic');
+      renderCategoryTree();
+      renderCollectionList();
+      renderArticleList();
+      renderDashboard();
+      renderPracticeEntry();
+      showToast(`已建立自訂分類「${check.name}」（收錄 ${pickedIds.length} 篇）`, 'success');
+    } catch (err) {
+      errEl.textContent = formatErr(err);
+      errEl.classList.remove('hidden');
+    }
+  };
+
+  openGenericModal('新增獨立自訂分類', [
+    el('p', { className: 'hint small', textContent: '自訂分類可將不同原分類（如「高三 / 英文」與「學測 / 英文」）的文章收錄到一起，不影響原本分類。' }),
+    el('label', { className: 'field' }, [el('span', { textContent: '自訂分類名稱' }), input]),
+    el('div', { className: 'field' }, [el('span', { textContent: '立即收錄現有文章（選填，之後可隨時增減）' }), picker.node]),
+    errEl,
+  ], [
+    el('button', { type: 'button', className: 'btn btn-outline', textContent: '取消', onclick: () => closeModal('modal-generic') }),
+    el('button', { type: 'button', className: 'btn btn-primary', textContent: '建立自訂分類', onclick: submit }),
+  ]);
+  setTimeout(() => input.focus(), 40);
+}
+
+function openRenameCollectionModal(colId) {
+  const col = state.customCollections[colId];
+  if (!col) return;
+  const input = el('input', { type: 'text', maxlength: '60', value: col.name });
+  const errEl = el('p', { className: 'error-text hidden' });
+
+  const submit = async () => {
+    errEl.classList.add('hidden');
+    const check = validateCollectionName(input.value);
+    if (!check.ok) {
+      errEl.textContent = check.message;
+      errEl.classList.remove('hidden');
+      return;
+    }
+    try {
+      await mutateCustomCollections((cols) => {
+        if (!cols[colId]) throw new Error('此自訂分類已不存在。');
+        if (hasDuplicateCollectionName(cols, check.name, colId)) {
+          throw new Error('已存在相同名稱的自訂分類。');
+        }
+        cols[colId] = { ...cols[colId], name: check.name, updatedAt: Date.now() };
+        return cols;
+      });
+      closeModal('modal-generic');
+      renderCollectionList();
+      renderArticleList();
+      renderDashboard();
+      renderPracticeEntry();
+      showToast(`已更名為「${check.name}」`, 'success');
+    } catch (err) {
+      errEl.textContent = formatErr(err);
+      errEl.classList.remove('hidden');
+    }
+  };
+
+  openGenericModal('重新命名自訂分類', [
+    el('label', { className: 'field' }, [el('span', { textContent: '自訂分類名稱' }), input]),
+    errEl,
+  ], [
+    el('button', { type: 'button', className: 'btn btn-outline', textContent: '取消', onclick: () => closeModal('modal-generic') }),
+    el('button', { type: 'button', className: 'btn btn-primary', textContent: '儲存', onclick: submit }),
+  ]);
+  setTimeout(() => input.focus(), 40);
+}
+
+async function handleDeleteCollection(colId) {
+  const col = state.customCollections[colId];
+  if (!col) return;
+  const ok = await confirmDialog({
+    title: '刪除自訂分類',
+    message: `確定要刪除自訂分類「${col.name}」嗎？此操作只會移除此自訂分組，不會刪除任何文章、原分類或學習紀錄。`,
+    confirmLabel: '刪除自訂分類',
+    danger: true,
+  });
+  if (!ok) return;
+
+  try {
+    setLoading(true, '正在刪除自訂分類...');
+    await mutateCustomCollections((cols) => {
+      delete cols[colId];
+      return cols;
+    });
+    if (state.selectedCollectionId === colId) {
+      state.selectedCollectionId = null;
+    }
+    renderCategoryTree();
+    renderCollectionList();
+    renderArticleList();
+    renderDashboard();
+    renderPracticeEntry();
+    showToast(`已刪除自訂分類「${col.name}」（原文章皆保留）`, 'success');
+  } catch (err) {
+    showToast(`刪除失敗：${formatErr(err)}`, 'error');
+  } finally {
+    setLoading(false);
+  }
+}
+
+function openManageCollectionArticlesModal(colId) {
+  const col = state.customCollections[colId];
+  if (!col) return;
+  const existingIds = new Set(state.articles.map((a) => a.id));
+  const currentValidIds = (col.articleIds || []).filter((id) => existingIds.has(id));
+  const picker = buildArticlePickerWidget(currentValidIds);
+  const errEl = el('p', { className: 'error-text hidden' });
+
+  const submit = async () => {
+    errEl.classList.add('hidden');
+    const nextIds = picker.getSelectedIds();
+    try {
+      await mutateCustomCollections((cols) => {
+        if (!cols[colId]) throw new Error('此自訂分類已不存在。');
+        cols[colId] = { ...cols[colId], articleIds: nextIds, updatedAt: Date.now() };
+        return cols;
+      });
+      closeModal('modal-generic');
+      renderCollectionList();
+      renderArticleList();
+      renderDashboard();
+      renderPracticeEntry();
+      showToast(`已更新「${col.name}」收錄文章（共 ${nextIds.length} 篇）`, 'success');
+    } catch (err) {
+      errEl.textContent = formatErr(err);
+      errEl.classList.remove('hidden');
+    }
+  };
+
+  openGenericModal(`管理自訂分類「${col.name}」文章`, [
+    picker.node,
+    errEl,
+  ], [
+    el('button', { type: 'button', className: 'btn btn-outline', textContent: '取消', onclick: () => closeModal('modal-generic') }),
+    el('button', { type: 'button', className: 'btn btn-primary', textContent: '儲存變更', onclick: submit }),
+  ]);
+}
+
+function openAssignArticleCollectionsModal(art) {
+  const selectedColIds = new Set(
+    getCollectionsForArticle(state.customCollections, art.id).map((c) => c.id),
+  );
+  const listWrap = el('div', { className: 'picker-list' });
+  const quickInput = el('input', { type: 'text', maxlength: '60', placeholder: '直接建立新自訂分類（例如：英文）' });
+  const errEl = el('p', { className: 'error-text hidden' });
+
+  const renderCheckboxes = () => {
+    clearNode(listWrap);
+    const cols = Object.values(state.customCollections || {})
+      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant'));
+    if (cols.length === 0) {
+      listWrap.appendChild(el('div', {
+        className: 'cat-empty-hint',
+        textContent: '尚未有任何自訂分類，可於下方直接輸入名稱建立並加入。',
+      }));
+      return;
+    }
+    for (const col of cols) {
+      const cb = el('input', { type: 'checkbox' });
+      cb.checked = selectedColIds.has(col.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) selectedColIds.add(col.id);
+        else selectedColIds.delete(col.id);
+      });
+      const count = getCollectionArticles(state.customCollections, col.id, state.articles).length;
+      listWrap.appendChild(el('label', { className: 'picker-row' }, [
+        cb,
+        el('div', { className: 'picker-row-info' }, [
+          el('span', { className: 'picker-row-title', textContent: `# ${col.name}` }),
+          el('span', { className: 'picker-row-sub', textContent: `目前收錄 ${count} 篇文章` }),
+        ]),
+      ]));
+    }
+  };
+
+  const handleQuickCreate = async () => {
+    errEl.classList.add('hidden');
+    const check = validateCollectionName(quickInput.value);
+    if (!check.ok) {
+      errEl.textContent = check.message;
+      errEl.classList.remove('hidden');
+      return;
+    }
+    try {
+      let newId = null;
+      await mutateCustomCollections((cols) => {
+        if (hasDuplicateCollectionName(cols, check.name)) {
+          throw new Error('已存在相同名稱的自訂分類。');
+        }
+        newId = genId('col');
+        const now = Date.now();
+        cols[newId] = {
+          id: newId,
+          name: check.name,
+          articleIds: [art.id],
+          createdAt: now,
+          updatedAt: now,
+        };
+        return cols;
+      });
+      selectedColIds.add(newId);
+      quickInput.value = '';
+      renderCheckboxes();
+      renderCollectionList();
+      renderArticleList();
+      renderDashboard();
+      renderPracticeEntry();
+      showToast(`已建立並加入「${check.name}」`, 'success');
+    } catch (err) {
+      errEl.textContent = formatErr(err);
+      errEl.classList.remove('hidden');
+    }
+  };
+
+  const submit = async () => {
+    errEl.classList.add('hidden');
+    try {
+      await mutateCustomCollections((cols) => {
+        const now = Date.now();
+        for (const col of Object.values(cols)) {
+          if (!col) continue;
+          const prev = Array.isArray(col.articleIds) ? col.articleIds : [];
+          const has = prev.includes(art.id);
+          const want = selectedColIds.has(col.id);
+          if (want && !has) {
+            cols[col.id] = { ...col, articleIds: [...prev, art.id], updatedAt: now };
+          } else if (!want && has) {
+            cols[col.id] = { ...col, articleIds: prev.filter((id) => id !== art.id), updatedAt: now };
+          }
+        }
+        return cols;
+      });
+      closeModal('modal-generic');
+      renderCollectionList();
+      renderArticleList();
+      renderDashboard();
+      renderPracticeEntry();
+      showToast('已更新此文章的自訂分類設定', 'success');
+    } catch (err) {
+      errEl.textContent = formatErr(err);
+      errEl.classList.remove('hidden');
+    }
+  };
+
+  renderCheckboxes();
+
+  openGenericModal(`設定「${art.title}」的自訂分類`, [
+    el('p', { className: 'hint small', textContent: `原分類：${getCategoryPath(art.categoryId)}（勾選自訂分類不會改變原本分類）` }),
+    listWrap,
+    el('div', { className: 'quick-create-row' }, [
+      quickInput,
+      el('button', { type: 'button', className: 'btn btn-sm btn-outline', textContent: '建立並勾選', onclick: handleQuickCreate }),
+    ]),
+    errEl,
+  ], [
+    el('button', { type: 'button', className: 'btn btn-outline', textContent: '取消', onclick: () => closeModal('modal-generic') }),
+    el('button', { type: 'button', className: 'btn btn-primary', textContent: '儲存', onclick: submit }),
+  ]);
+}
+
 // ==================== 9. 文章列表、搜尋與匯入建立 ====================
 function getScopedArticles() {
+  if (state.selectedCollectionId && state.customCollections[state.selectedCollectionId]) {
+    return getCollectionArticles(state.customCollections, state.selectedCollectionId, state.articles);
+  }
   const sel = state.selectedCategoryId;
   if (sel === CAT_ALL) return state.articles;
   if (sel === CAT_UNCATEGORIZED) {
@@ -1185,11 +1674,14 @@ function renderArticleList() {
   const listEl = $('article-list');
   clearNode(listEl);
 
-  const scopeLabel = state.selectedCategoryId === CAT_ALL
-    ? '全知識庫'
-    : state.selectedCategoryId === CAT_UNCATEGORIZED
-      ? '未分類'
-      : getCategoryPath(state.selectedCategoryId);
+  const activeCol = state.selectedCollectionId ? state.customCollections[state.selectedCollectionId] : null;
+  const scopeLabel = activeCol
+    ? `自訂分類：# ${activeCol.name}`
+    : state.selectedCategoryId === CAT_ALL
+      ? '全知識庫'
+      : state.selectedCategoryId === CAT_UNCATEGORIZED
+        ? '未分類'
+        : getCategoryPath(state.selectedCategoryId);
   $('lib-scope-label').textContent = state.deepSearchHits
     ? `${scopeLabel}（全文與題庫搜尋結果：「${state.deepSearchActiveQuery}」）`
     : scopeLabel;
@@ -1229,12 +1721,24 @@ function renderArticleList() {
   });
 
   if (filtered.length === 0) {
-    listEl.appendChild(el('div', {
-      className: 'empty-state',
-      textContent: state.articles.length === 0
-        ? '目前還沒有任何文章，點擊右上角「＋ 新增文章」開始建立。'
-        : '此範圍內沒有符合條件的文章。',
-    }));
+    const emptyChildren = [
+      el('p', {
+        textContent: activeCol
+          ? `自訂分類「${activeCol.name}」目前沒有符合條件的文章。`
+          : state.articles.length === 0
+            ? '目前還沒有任何文章，點擊右上角「＋ 新增文章」開始建立。'
+            : '此範圍內沒有符合條件的文章。',
+      }),
+    ];
+    if (activeCol) {
+      emptyChildren.push(el('button', {
+        type: 'button',
+        className: 'btn btn-sm btn-primary mt-sm',
+        textContent: '＋ 挑選文章加入此自訂分類',
+        onclick: () => openManageCollectionArticlesModal(activeCol.id),
+      }));
+    }
+    listEl.appendChild(el('div', { className: 'empty-state' }, emptyChildren));
     return;
   }
 
@@ -1249,6 +1753,21 @@ function renderArticleList() {
     }
     if ((art.weakConceptCount || 0) > 0) {
       badges.push(el('span', { className: 'badge badge-weak', textContent: `待補強 ${art.weakConceptCount}` }));
+    }
+    const artCols = getCollectionsForArticle(state.customCollections, art.id);
+    for (const c of artCols) {
+      badges.push(el('button', {
+        type: 'button',
+        className: 'badge badge-collection',
+        title: `檢視自訂分類「${c.name}」`,
+        textContent: `# ${c.name}`,
+        onclick: () => {
+          state.selectedCollectionId = c.id;
+          renderCategoryTree();
+          renderCollectionList();
+          renderArticleList();
+        },
+      }));
     }
 
     const catText = getCategoryPath(art.categoryId);
@@ -1286,6 +1805,12 @@ function renderArticleList() {
           className: 'btn btn-sm btn-outline',
           textContent: '管理題庫',
           onclick: () => openBankView(art.id),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-sm btn-outline',
+          textContent: '自訂分類',
+          onclick: () => openAssignArticleCollectionsModal(art),
         }),
         el('button', {
           type: 'button',
@@ -1660,6 +2185,7 @@ async function handleDeleteArticle(art) {
     await finishDeleteArticlePipeline(art.id);
 
     renderCategoryTree();
+    renderCollectionList();
     renderArticleList();
     renderDashboard();
     renderPracticeEntry();
@@ -2144,6 +2670,27 @@ function renderPracticeEntry() {
     $('btn-entry-category').disabled = false;
   }
 
+  const colSel = $('entry-collection-select');
+  if (colSel) {
+    clearNode(colSel);
+    const cols = Object.values(state.customCollections || {})
+      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hant'));
+    if (cols.length === 0) {
+      colSel.appendChild(el('option', { value: '', textContent: '（尚無自訂分類）' }));
+      $('btn-entry-collection').disabled = true;
+    } else {
+      $('btn-entry-collection').disabled = false;
+      for (const col of cols) {
+        const inCol = getCollectionArticles(state.customCollections, col.id, state.articles);
+        const readyCount = inCol.filter((a) => a.status === 'ready').length;
+        colSel.appendChild(el('option', {
+          value: col.id,
+          textContent: `# ${col.name}（可練習 ${readyCount} / 共 ${inCol.length} 篇）`,
+        }));
+      }
+    }
+  }
+
   const artSel = $('entry-article-select');
   clearNode(artSel);
   const readyArts = state.articles.filter((a) => a.status === 'ready');
@@ -2190,6 +2737,23 @@ async function startPractice({ scopeType, categoryId = null, articleId = null })
           showToast('此分類內的文章都還沒有建立候選題庫，請先為文章補建題庫。', 'warn', 4500);
         } else {
           showToast('此分類及子分類底下目前沒有文章。', 'warn');
+        }
+        return;
+      }
+    } else if (scopeType === 'collection') {
+      const col = state.customCollections[categoryId];
+      if (!col) {
+        showToast('找不到指定的自訂分類。', 'error');
+        return;
+      }
+      const inColAll = getCollectionArticles(state.customCollections, categoryId, state.articles);
+      pool = inColAll.filter((a) => a.status === 'ready');
+      scopeAllCount = inColAll.length;
+      if (pool.length === 0) {
+        if (scopeAllCount > 0) {
+          showToast(`自訂分類「${col.name}」內的文章都尚未建立候選題庫，請先建立題庫。`, 'warn', 4500);
+        } else {
+          showToast(`自訂分類「${col.name}」目前尚未收錄任何文章，請先加入文章。`, 'warn', 4500);
         }
         return;
       }
@@ -3183,6 +3747,8 @@ function renderResultView(graded, content, progress, articleId, scopeType, scope
   nextBtn.onclick = () => {
     if (scopeType === 'category' && scopeCategoryId) {
       startPractice({ scopeType: 'category', categoryId: scopeCategoryId });
+    } else if (scopeType === 'collection' && scopeCategoryId) {
+      startPractice({ scopeType: 'collection', categoryId: scopeCategoryId });
     } else {
       startPractice({ scopeType: 'all' });
     }
@@ -3395,8 +3961,10 @@ function clearRuntimeState() {
   state.user = null;
   state.categoryNodes = {};
   state.categoryRev = 0;
+  state.customCollections = {};
   state.articles = [];
   state.selectedCategoryId = CAT_ALL;
+  state.selectedCollectionId = null;
   state.searchQuery = '';
   state.searchStatus = 'all';
   state.deepSearchHits = null;
@@ -3410,6 +3978,7 @@ function clearRuntimeState() {
   $('lib-search-input').value = '';
   clearNode($('article-list'));
   clearNode($('category-tree-list'));
+  clearNode($('collection-list'));
   clearNode($('practice-body'));
   clearNode($('answer-bank'));
   clearNode($('result-body'));
@@ -3508,7 +4077,19 @@ function bindEvents() {
   // Library
   $('btn-lib-new-article').addEventListener('click', openImportModal);
   $('btn-cat-add-root').addEventListener('click', () => openAddCategoryModal(null));
+  if ($('btn-col-add')) {
+    $('btn-col-add').addEventListener('click', openAddCollectionModal);
+  }
+  if ($('btn-col-manage-articles')) {
+    $('btn-col-manage-articles').addEventListener('click', () => {
+      if (state.selectedCollectionId) openManageCollectionArticlesModal(state.selectedCollectionId);
+    });
+  }
   $('btn-cat-practice-selected').addEventListener('click', () => {
+    if (state.selectedCollectionId && state.customCollections[state.selectedCollectionId]) {
+      startPractice({ scopeType: 'collection', categoryId: state.selectedCollectionId });
+      return;
+    }
     if (state.selectedCategoryId !== CAT_ALL && state.selectedCategoryId !== CAT_UNCATEGORIZED) {
       startPractice({ scopeType: 'category', categoryId: state.selectedCategoryId });
     }
@@ -3629,6 +4210,12 @@ function bindEvents() {
     const cid = $('entry-category-select').value;
     if (cid) startPractice({ scopeType: 'category', categoryId: cid });
   });
+  if ($('btn-entry-collection')) {
+    $('btn-entry-collection').addEventListener('click', () => {
+      const colId = $('entry-collection-select').value;
+      if (colId) startPractice({ scopeType: 'collection', categoryId: colId });
+    });
+  }
   $('btn-entry-article').addEventListener('click', () => {
     const aid = $('entry-article-select').value;
     if (aid) startPractice({ scopeType: 'article', articleId: aid });

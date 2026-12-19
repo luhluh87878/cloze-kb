@@ -1,9 +1,9 @@
-const CACHE_NAME = 'cloze-kb-shell-v4';
+const CACHE_NAME = 'cloze-kb-shell-v5';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=4',
-  './app.js',
+  './styles.css?v=5',
+  './app.js?v=5',
   './core.js',
   './richRender.js',
   './manifest.webmanifest',
