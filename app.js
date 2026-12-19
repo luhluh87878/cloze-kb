@@ -1567,7 +1567,8 @@ async function handleSaveNewArticle() {
     renderArticleList();
     renderDashboard();
     renderPracticeEntry();
-    showToast('文章已建立！', 'success');
+    showToast('文章已建立並凍結原文，接著請建立空格候選字句。', 'success');
+    await openBankView(articleId);
   } catch (err) {
     errEl.textContent = `建立失敗：${formatErr(err)}`;
     errEl.classList.remove('hidden');
