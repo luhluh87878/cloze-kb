@@ -1564,10 +1564,10 @@ async function handleSaveNewArticle() {
     state.articles.unshift({ id: articleId, ...metaDoc });
     closeModal('modal-article-import');
     renderCategoryTree();
+    renderArticleList();
     renderDashboard();
     renderPracticeEntry();
-    showToast('文章已建立並凍結原文，接著可建立候選題庫。', 'success');
-    await openBankView(articleId);
+    showToast('文章已建立！', 'success');
   } catch (err) {
     errEl.textContent = `建立失敗：${formatErr(err)}`;
     errEl.classList.remove('hidden');
@@ -1720,7 +1720,9 @@ function renderBankView() {
 
   $('bank-article-title').textContent = art.title;
   $('bank-article-meta').textContent = `分類：${getCategoryPath(art.categoryId)}・CJK ${art.cjkCount || 0} 字・空白分隔 ${art.wordCount || 0} 詞・${art.byteSize || 0} B`;
-  $('btn-bank-practice').disabled = state.bank.data.occurrences.length === 0;
+  const hasOccs = state.bank.data.occurrences.length > 0;
+  $('btn-bank-practice').disabled = !hasOccs;
+  $('btn-bank-practice').classList.toggle('hidden', !hasOccs);
 
   // 容量預檢條
   const bankBytes = utf8ByteLength(encodeBankPayload(state.bank.data));
