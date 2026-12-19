@@ -93,7 +93,7 @@ const db = app ? getFirestore(app) : null;
 // 常數鍵名
 const CAT_ALL = '__ALL__';
 const CAT_UNCATEGORIZED = '__UNCATEGORIZED__';
-const BYOK_STORAGE_KEY = 'cloze_kb_byok_v1';
+const AI_BACKEND_URL = 'https://cloze-kb-ai-backend-311205023622.us-east1.run.app';
 const IDB_NAME = 'cloze_kb_cache_v1';
 const IDB_STORE = 'articles';
 const BATCH_DELETE_CHUNK = 400;
@@ -109,12 +109,20 @@ const state = {
   selectedCategoryId: CAT_ALL,
   searchQuery: '',
   searchStatus: 'all',
+  sortBy: 'recent_created',
   deepSearchHits: null, // Set<articleId> | null
   deepSearchActiveQuery: '',
   inProgressSession: null, // { id, articleId, articleTitle, updatedAt, ... }
   errorTab: 'weak',
   errorItemsCache: [],
   lastPracticedArticleId: null,
+  todayCompletedCount: 0,
+  aiService: {
+    checked: false,
+    available: false,
+    busy: false,
+    lastError: '',
+  },
 
   // 匯入視窗狀態
   importSourceType: 'paste',
@@ -140,6 +148,15 @@ const state = {
     content: '',
     snapshot: null,
     draftAnswers: {}, // { [slotIndexStr]: optionTokenId }
+    timing: {
+      activeMs: 0,
+      lastTickAt: null,
+      paused: true,
+      slots: {}, // { [slotIndexStr]: { presentedAtMs, firstFilledMs, lastChangedMs, accumulatedMs, changeCount } }
+    },
+    slotNodes: new Map(),
+    chipNodes: new Map(),
+    domBuiltKey: null,
     viewMode: 'focus', // 'focus' | 'full'
     activeSlotIndex: 0,
     selectedChipId: null,
@@ -388,6 +405,9 @@ async function refreshIdbCacheInfo() {
 
 // ==================== 5. 檢視切換與導覽 ====================
 function switchView(viewName) {
+  if (state.activeView === 'practice' && viewName !== 'practice') {
+    pausePracticeTimer();
+  }
   state.activeView = viewName;
   const viewIds = [
     'dashboard', 'library', 'bank', 'practice-entry',
@@ -408,9 +428,11 @@ function switchView(viewName) {
 
   if (viewName === 'dashboard') renderDashboard();
   else if (viewName === 'library') { renderCategoryTree(); renderArticleList(); }
+  else if (viewName === 'bank') { checkAiServiceStatus(); }
   else if (viewName === 'practice-entry') renderPracticeEntry();
+  else if (viewName === 'practice') { resumePracticeTimer(); updateAnswerBarPadding(); }
   else if (viewName === 'errors') loadAndRenderErrors();
-  else if (viewName === 'settings') { loadByokForm(); refreshIdbCacheInfo(); }
+  else if (viewName === 'settings') { checkAiServiceStatus(); refreshIdbCacheInfo(); }
 
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
@@ -554,12 +576,22 @@ function renderDashboard() {
   let totalCorrect = 0;
   let dueArticles = 0;
   let weakConcepts = 0;
+  let totalResponseMs = 0;
+  let fastCorrectTotal = 0;
+  let slowCorrectTotal = 0;
+  let slowingConcepts = 0;
+  let todayPracticedArticles = 0;
 
   for (const a of arts) {
     totalPhrases += a.phraseCount || 0;
     totalSessions += a.practiceCount || 0;
     totalAnswers += a.totalAnswers || 0;
     totalCorrect += a.totalCorrect || 0;
+    totalResponseMs += a.totalResponseMs || 0;
+    fastCorrectTotal += a.fastCorrectTotal || 0;
+    slowCorrectTotal += a.slowCorrectTotal || 0;
+    slowingConcepts += a.slowingConceptCount || 0;
+    if (a.lastPracticedDay === todayDay) todayPracticedArticles += 1;
     if (isArticleDue(a, todayDay)) dueArticles += 1;
     weakConcepts += a.weakConceptCount || 0;
   }
@@ -567,12 +599,27 @@ function renderDashboard() {
   $('kpi-articles').textContent = String(arts.length);
   $('kpi-phrases').textContent = String(totalPhrases);
   $('kpi-sessions').textContent = String(totalSessions);
+  if ($('kpi-today-sessions')) {
+    $('kpi-today-sessions').textContent = String(Math.max(state.todayCompletedCount || 0, todayPracticedArticles));
+  }
   $('kpi-answers').textContent = String(totalAnswers);
   $('kpi-accuracy').textContent = totalAnswers > 0
     ? `${Math.round((totalCorrect / totalAnswers) * 100)}%`
     : '—';
   $('kpi-due-articles').textContent = String(dueArticles);
   $('kpi-weak-concepts').textContent = String(weakConcepts);
+  if ($('kpi-avg-time')) {
+    $('kpi-avg-time').textContent = totalAnswers > 0 && totalResponseMs > 0
+      ? `${(totalResponseMs / totalAnswers / 1000).toFixed(1)} 秒`
+      : '—';
+  }
+  if ($('kpi-fast-rate')) {
+    $('kpi-fast-rate').textContent = totalCorrect > 0 && (fastCorrectTotal + slowCorrectTotal) > 0
+      ? `${Math.min(100, Math.round((fastCorrectTotal / totalCorrect) * 100))}%`
+      : '—';
+  }
+  if ($('kpi-slow-correct')) $('kpi-slow-correct').textContent = String(slowCorrectTotal);
+  if ($('kpi-slowing-concepts')) $('kpi-slowing-concepts').textContent = String(slowingConcepts);
 
   const resumeBanner = $('resume-banner-dash');
   resumeBanner.classList.toggle('hidden', !state.inProgressSession);
@@ -971,13 +1018,33 @@ function renderArticleList() {
   const todayDay = getLocalStudyDay();
 
   const filtered = getScopedArticles().filter((a) => {
-    if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+    if (statusFilter === 'due') {
+      if (a.status !== 'ready' || !isArticleDue(a, todayDay)) return false;
+    } else if (statusFilter !== 'all' && a.status !== statusFilter) {
+      return false;
+    }
     if (!q) return true;
     if (state.deepSearchHits && state.deepSearchActiveQuery === state.searchQuery.trim()) {
       return state.deepSearchHits.has(a.id);
     }
     return (a.title || '').toLowerCase().includes(q)
       || (a.summary || '').toLowerCase().includes(q);
+  });
+
+  filtered.sort((a, b) => {
+    if (state.sortBy === 'familiarity_asc') {
+      return (a.familiarity || 0) - (b.familiarity || 0);
+    }
+    if (state.sortBy === 'last_practiced') {
+      return (b.lastPracticedDay ?? -1) - (a.lastPracticedDay ?? -1);
+    }
+    if (state.sortBy === 'due_first') {
+      const aDue = isArticleDue(a, todayDay) ? 0 : 1;
+      const bDue = isArticleDue(b, todayDay) ? 0 : 1;
+      if (aDue !== bDue) return aDue - bDue;
+      return (a.familiarity || 0) - (b.familiarity || 0);
+    }
+    return (b.createdAt || 0) - (a.createdAt || 0);
   });
 
   if (filtered.length === 0) {
@@ -1007,6 +1074,10 @@ function renderArticleList() {
     const accText = (art.totalAnswers || 0) > 0
       ? `${Math.round(((art.totalCorrect || 0) / art.totalAnswers) * 100)}%`
       : '—';
+    const avgSec = art.avgResponseMs > 0 ? `${(art.avgResponseMs / 1000).toFixed(1)}s` : '—';
+    const lastDayText = art.lastPracticedDay !== undefined && art.lastPracticedDay !== null
+      ? formatStudyDay(art.lastPracticedDay)
+      : '尚未練習';
 
     const card = el('article', { className: 'article-item' }, [
       el('div', { className: 'article-item-head' }, [
@@ -1017,8 +1088,8 @@ function renderArticleList() {
       el('div', { className: 'article-item-meta' }, [
         el('span', { textContent: `分類：${catText}` }),
         el('span', { textContent: `題庫：${art.phraseCount || 0} 組 / ${art.occurrenceCount || 0} 位置` }),
-        el('span', { textContent: `練習：${art.practiceCount || 0} 次（正確率 ${accText}）` }),
-        el('span', { textContent: `${art.byteSize || 0} B` }),
+        el('span', { textContent: `熟悉度：${art.familiarity || 0}%（正確率 ${accText}）` }),
+        el('span', { textContent: `最近練習：${lastDayText}・均時 ${avgSec}` }),
       ]),
       el('div', { className: 'article-item-actions' }, [
         el('button', {
@@ -1778,71 +1849,110 @@ async function handleImportAiJson() {
   }
 }
 
-function getByokConfig() {
-  try {
-    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
+function updateAiStatusUI() {
+  const s = state.aiService;
+  const setPill = (id, mode, text) => {
+    const node = $(id);
+    if (!node) return;
+    node.className = `status-pill ${mode === 'ok' ? 'status-ok' : mode === 'warn' ? 'status-warn' : 'status-err'}`;
+    node.textContent = text;
+  };
+
+  if (!s.checked) {
+    setPill('ai-status-conn', 'warn', '檢查中');
+    setPill('ai-status-article', 'warn', '檢查中');
+    setPill('ai-status-candidate', 'warn', '檢查中');
+    setPill('bank-ai-status', 'warn', '檢查中');
+    if ($('ai-status-msg')) $('ai-status-msg').textContent = '正在連線至安全 AI 後端檢查狀態...';
+    return;
+  }
+
+  if (s.busy) {
+    setPill('ai-status-conn', 'warn', '處理中');
+    setPill('bank-ai-status', 'warn', '分析中');
+    if ($('ai-status-msg')) $('ai-status-msg').textContent = '正在處理文章分析請求...';
+    return;
+  }
+
+  if (s.available) {
+    setPill('ai-status-conn', 'ok', '正常連線');
+    setPill('ai-status-article', 'ok', '可使用');
+    setPill('ai-status-candidate', 'ok', '可使用');
+    setPill('bank-ai-status', 'ok', 'AI 已連線');
+    if ($('ai-status-msg')) $('ai-status-msg').textContent = 'AI 後端服務運作正常，無須手動設定金鑰。';
+  } else {
+    setPill('ai-status-conn', 'err', '暫無法使用');
+    setPill('ai-status-article', 'err', '暫不可用');
+    setPill('ai-status-candidate', 'err', '暫不可用');
+    setPill('bank-ai-status', 'warn', '改用備援');
+    if ($('ai-status-msg')) {
+      $('ai-status-msg').textContent = s.lastError || 'AI 後端服務目前暫時無法使用，您仍可正常使用知識庫、練習與 Prompt 貼回匯入。';
+    }
   }
 }
 
-async function handleRunByokAi() {
-  const cfg = getByokConfig();
-  if (!cfg || !cfg.key) {
-    showToast('尚未在「設定」頁填入本機 BYOK API 金鑰，請先設定或改用 Prompt 貼回模式。', 'warn', 4500);
+async function checkAiServiceStatus() {
+  updateAiStatusUI();
+  try {
+    const resp = await fetch(`${AI_BACKEND_URL}/api/ai/status`, { method: 'GET' });
+    const data = await resp.json();
+    state.aiService.checked = true;
+    state.aiService.available = Boolean(resp.ok && data.available);
+    state.aiService.lastError = state.aiService.available
+      ? ''
+      : '後端 AI 服務尚未啟用或暫時離線（不影響既有文章與題庫）。';
+  } catch {
+    state.aiService.checked = true;
+    state.aiService.available = false;
+    state.aiService.lastError = '無法連線至 AI 後端服務，請稍後重試。';
+  }
+  updateAiStatusUI();
+}
+
+async function handleRunAutoAi() {
+  if (state.aiService.busy) {
+    showToast('AI 正在分析中，請稍候...', 'info');
     return;
   }
   const art = state.articles.find((a) => a.id === state.bank.articleId);
-  if (!art) return;
+  if (!art || !state.user) return;
   const prompt = buildAiAnalysisPrompt(art.title, state.bank.content);
 
+  state.aiService.busy = true;
+  updateAiStatusUI();
   try {
-    setLoading(true, '正在透過本機 BYOK 呼叫 AI...');
-    let outText = '';
-    if (cfg.provider === 'gemini') {
-      if (!cfg.model) {
-        throw new Error('請先在設定頁填入你要使用的 Gemini 模型名稱（例如你在 Google AI Studio 查詢到的模型代號）。');
-      }
-      const endpoint = cfg.endpoint
-        || `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(cfg.key)}`;
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-        }),
-      });
-      if (!resp.ok) throw new Error(`API 回應錯誤（HTTP ${resp.status}）`);
-      const data = await resp.json();
-      outText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-    } else {
-      if (!cfg.endpoint || !cfg.model) {
-        throw new Error('OpenAI 相容端點需要同時填入「端點 URL」與「模型名稱」。');
-      }
-      const resp = await fetch(cfg.endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cfg.key}`,
-        },
-        body: JSON.stringify({
-          model: cfg.model,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.2,
-        }),
-      });
-      if (!resp.ok) throw new Error(`API 回應錯誤（HTTP ${resp.status}）`);
-      const data = await resp.json();
-      outText = data?.choices?.[0]?.message?.content || '';
+    setLoading(true, '正在透過安全後端分析文章重點...');
+    const idToken = await state.user.getIdToken();
+    const resp = await fetch(`${AI_BACKEND_URL}/api/ai/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        title: art.title,
+        content: state.bank.content,
+        prompt,
+      }),
+    });
+
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.message || `AI 服務暫時無法回應（HTTP ${resp.status}）`);
     }
 
-    if (!outText) throw new Error('AI 未回傳任何文字內容。');
+    const outText = data.rawText || '';
+    if (!outText) throw new Error('AI 未回傳可用內容。');
     $('ai-json-input').value = outText;
-    showToast('已取得 AI 回覆！請檢視後按「驗證原文並匯入題庫」（或直接自動匯入確認）。', 'success', 4500);
+    state.aiService.available = true;
+    state.aiService.lastError = '';
+    showToast('AI 分析完成！請確認下方 JSON 後按「驗證原文並匯入題庫」。', 'success', 5000);
   } catch (err) {
-    showToast(`BYOK 呼叫失敗（可能是 CORS 限制或金鑰／模型設定錯誤，可改用 Prompt 貼回）：${formatErr(err)}`, 'error', 6000);
+    state.aiService.lastError = err.message || 'AI 服務暫時無法回應';
+    showToast(`${state.aiService.lastError}（您仍可使用「複製 Prompt」或手動新增候選字句）`, 'error', 6000);
   } finally {
+    state.aiService.busy = false;
+    updateAiStatusUI();
     setLoading(false);
   }
 }
@@ -2043,11 +2153,141 @@ async function discardInProgressSession() {
   }
 }
 
+function updateAnswerBarPadding() {
+  const bar = document.querySelector('#view-practice .sticky-answer-bar');
+  const view = $('view-practice');
+  if (!bar || !view) return;
+  const h = bar.offsetHeight || 180;
+  view.style.setProperty('--answer-bar-pad', `${h + 28}px`);
+}
+
+function getCurrentActiveMs() {
+  const t = state.practice.timing;
+  if (!t) return 0;
+  if (t.paused || t.lastTickAt === null) return t.activeMs;
+  const delta = Math.max(0, Date.now() - t.lastTickAt);
+  // 排除單次長時間休眠（例如電腦休眠超過 90 秒）
+  return t.activeMs + Math.min(delta, 90000);
+}
+
+function pausePracticeTimer() {
+  const t = state.practice.timing;
+  if (!t || t.paused) return;
+  t.activeMs = getCurrentActiveMs();
+  t.lastTickAt = null;
+  t.paused = true;
+}
+
+function resumePracticeTimer() {
+  const t = state.practice.timing;
+  if (!t || !state.practice.sessionId || state.activeView !== 'practice' || document.hidden) return;
+  if (!t.paused && t.lastTickAt !== null) return;
+  t.lastTickAt = Date.now();
+  t.paused = false;
+  const activeNow = t.activeMs;
+  for (const q of (state.practice.snapshot?.questions || [])) {
+    const k = String(q.slotIndex);
+    if (!t.slots[k]) {
+      t.slots[k] = {
+        presentedAtMs: activeNow,
+        firstFilledMs: null,
+        lastChangedMs: null,
+        accumulatedMs: 0,
+        changeCount: 0,
+      };
+    }
+  }
+}
+
+function recordSlotFillTiming(slotIndex) {
+  const t = state.practice.timing;
+  if (!t) return;
+  const activeNow = getCurrentActiveMs();
+  t.activeMs = activeNow;
+  if (!t.paused) t.lastTickAt = Date.now();
+
+  const k = String(slotIndex);
+  const slot = t.slots[k] || {
+    presentedAtMs: activeNow,
+    firstFilledMs: null,
+    lastChangedMs: null,
+    accumulatedMs: 0,
+    changeCount: 0,
+  };
+
+  if (slot.firstFilledMs === null) {
+    slot.firstFilledMs = activeNow;
+    slot.lastChangedMs = activeNow;
+    slot.accumulatedMs = Math.max(400, activeNow - (slot.presentedAtMs ?? activeNow));
+  } else {
+    slot.changeCount = (slot.changeCount || 0) + 1;
+    const sinceLast = Math.max(0, activeNow - (slot.lastChangedMs ?? activeNow));
+    slot.lastChangedMs = activeNow;
+    // 更換答案時保留初次提取時間，僅以小幅上限累加調整，避免反覆點擊失真
+    slot.accumulatedMs = Math.min(120000, (slot.accumulatedMs || 0) + Math.min(sinceLast, 8000));
+  }
+  t.slots[k] = slot;
+}
+
+function saveLocalDraftFallback(sessionId, draftAnswers, timing) {
+  if (!sessionId) return;
+  try {
+    localStorage.setItem(`cloze_kb_draft_${sessionId}`, JSON.stringify({
+      draftAnswers,
+      timing: { activeMs: getCurrentActiveMs(), slots: timing?.slots || {} },
+      savedAt: Date.now(),
+    }));
+  } catch {}
+}
+
+function loadLocalDraftFallback(sessionId) {
+  if (!sessionId) return null;
+  try {
+    const raw = localStorage.getItem(`cloze_kb_draft_${sessionId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalDraftFallback(sessionId) {
+  if (!sessionId) return;
+  try { localStorage.removeItem(`cloze_kb_draft_${sessionId}`); } catch {}
+}
+
 function enterPracticeUI(sessionDoc, content, snapshot) {
   if (state.practice.saveTimer) {
     clearTimeout(state.practice.saveTimer);
     state.practice.saveTimer = null;
   }
+
+  const localFallback = loadLocalDraftFallback(sessionDoc.id);
+  const cloudTiming = sessionDoc.draftTiming || null;
+  const useLocal = localFallback && (!sessionDoc.updatedAt || localFallback.savedAt > sessionDoc.updatedAt);
+
+  const initialAnswers = useLocal
+    ? { ...(localFallback.draftAnswers || {}) }
+    : { ...(sessionDoc.draftAnswers || {}) };
+  const initialTiming = useLocal
+    ? localFallback.timing
+    : (cloudTiming || { activeMs: 0, slots: {} });
+
+  const slotsInit = {};
+  const baseActive = Number(initialTiming?.activeMs || 0);
+  for (const q of (snapshot?.questions || [])) {
+    const k = String(q.slotIndex);
+    const prevSlot = initialTiming?.slots?.[k];
+    slotsInit[k] = prevSlot
+      ? { ...prevSlot }
+      : {
+          presentedAtMs: baseActive,
+          firstFilledMs: null,
+          lastChangedMs: null,
+          accumulatedMs: 0,
+          changeCount: 0,
+        };
+  }
+
   state.practice = {
     sessionId: sessionDoc.id,
     articleId: sessionDoc.articleId,
@@ -2057,7 +2297,16 @@ function enterPracticeUI(sessionDoc, content, snapshot) {
     revision: Number.isInteger(sessionDoc.revision) ? sessionDoc.revision : 0,
     content,
     snapshot,
-    draftAnswers: { ...(sessionDoc.draftAnswers || {}) },
+    draftAnswers: initialAnswers,
+    timing: {
+      activeMs: baseActive,
+      lastTickAt: null,
+      paused: true,
+      slots: slotsInit,
+    },
+    slotNodes: new Map(),
+    chipNodes: new Map(),
+    domBuiltKey: null,
     viewMode: 'focus',
     activeSlotIndex: 0,
     selectedChipId: null,
@@ -2072,9 +2321,11 @@ function enterPracticeUI(sessionDoc, content, snapshot) {
   document.querySelectorAll('[data-practice-view]').forEach((b) => {
     b.classList.toggle('active', b.dataset.practiceView === 'focus');
   });
-  $('practice-draft-state').textContent = '草稿已同步';
+  $('practice-draft-state').textContent = useLocal ? '已恢復本地作答草稿' : '草稿已同步';
   switchView('practice');
-  renderPracticeView();
+  renderPracticeView(true);
+  resumePracticeTimer();
+  requestAnimationFrame(updateAnswerBarPadding);
 }
 
 // ==================== 12. 拖曳填空渲染、雙向點選與草稿續存 ====================
@@ -2089,21 +2340,18 @@ function findSlotHoldingToken(tokenId) {
   return null;
 }
 
-function renderPracticeView() {
+function computeSlotMinWidthPx(expectedText) {
+  const chars = Array.from(String(expectedText || '')).length;
+  return Math.max(96, Math.min(220, chars * 15 + 24));
+}
+
+function buildPracticeDOM() {
   const p = state.practice;
   if (!p.snapshot) return;
   const qs = p.snapshot.questions || [];
-  const total = qs.length;
-  const filled = qs.filter((q) => Boolean(p.draftAnswers[String(q.slotIndex)])).length;
-
-  $('practice-article-title').textContent = p.articleTitle;
-  $('practice-filled-count').textContent = String(filled);
-  $('practice-total-count').textContent = String(total);
-  $('btn-practice-submit').disabled = filled < total || p.isSubmitting || p.conflictHalted;
-
-  // 渲染文章段落（專注段落或全文）
   const body = $('practice-body');
   clearNode(body);
+  p.slotNodes = new Map();
 
   const paras = splitIntoParagraphs(p.content);
   const paraQuestions = paras.map((para) => qs.filter((q) => q.start >= para.start && q.end <= para.end));
@@ -2134,32 +2382,33 @@ function renderPracticeView() {
       if (q.start > cursor) {
         pEl.appendChild(document.createTextNode(p.content.slice(cursor, q.start)));
       }
-      const tokenId = p.draftAnswers[String(q.slotIndex)] || null;
-      const opt = tokenId ? getOptionById(tokenId) : null;
-      const slotClasses = ['cloze-slot'];
-      if (opt) slotClasses.push('is-filled');
-      if (p.activeSlotIndex === q.slotIndex) slotClasses.push('is-active');
-      if (p.selectedSlotIndex === q.slotIndex) slotClasses.push('is-selected-slot');
 
       const slotNode = el('span', {
-        className: slotClasses.join(' '),
+        className: 'cloze-slot',
         tabIndex: 0,
         role: 'button',
         dataset: { slotIndex: String(q.slotIndex) },
-        'aria-label': opt ? `空格 ${q.slotIndex + 1}，已填 ${opt.text}` : `空格 ${q.slotIndex + 1}，未填`,
-      }, [
-        opt
-          ? el('span', { className: 'cloze-slot-text', textContent: opt.text })
-          : el('span', { className: 'cloze-num', textContent: String(q.slotIndex + 1) }),
-      ]);
+      });
+      slotNode.style.setProperty('--slot-min-w', `${computeSlotMinWidthPx(q.expectedText)}px`);
 
       slotNode.addEventListener('click', () => handleSlotClick(q.slotIndex));
       slotNode.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleSlotClick(q.slotIndex); }
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleSlotClick(q.slotIndex);
+        } else if (e.key === 'Backspace' || e.key === 'Delete') {
+          e.preventDefault();
+          removeTokenFromSlot(q.slotIndex);
+        }
       });
-      if (opt) {
-        slotNode.addEventListener('pointerdown', (e) => beginPointerDrag(e, { type: 'slot', slotIndex: q.slotIndex, tokenId, text: opt.text }));
-      }
+      slotNode.addEventListener('pointerdown', (e) => {
+        const curToken = state.practice.draftAnswers[String(q.slotIndex)] || null;
+        if (!curToken) return;
+        const opt = getOptionById(curToken);
+        if (opt) beginPointerDrag(e, { type: 'slot', slotIndex: q.slotIndex, tokenId: curToken, text: opt.text });
+      });
+
+      p.slotNodes.set(q.slotIndex, slotNode);
       pEl.appendChild(slotNode);
       cursor = q.end;
     }
@@ -2169,30 +2418,92 @@ function renderPracticeView() {
     body.appendChild(pEl);
   }
 
-  // 渲染底部答案區晶片
+  // 建立底部答案區晶片（僅重建一次）
   const bankEl = $('answer-bank');
   clearNode(bankEl);
-  const usedTokens = new Set(Object.values(p.draftAnswers).filter(Boolean));
+  p.chipNodes = new Map();
   const opts = p.snapshot.options || [];
-  let remainingCount = 0;
 
   for (const opt of opts) {
-    const isUsed = usedTokens.has(opt.optionTokenId);
-    if (!isUsed) remainingCount += 1;
     const chip = el('button', {
       type: 'button',
-      className: `answer-chip ${isUsed ? 'is-used' : ''} ${p.selectedChipId === opt.optionTokenId ? 'is-selected' : ''}`,
+      className: 'answer-chip',
       dataset: { tokenId: opt.optionTokenId },
       textContent: opt.text,
     });
     chip.addEventListener('click', () => handleChipClick(opt.optionTokenId));
     chip.addEventListener('pointerdown', (e) => beginPointerDrag(e, { type: 'chip', tokenId: opt.optionTokenId, text: opt.text }));
+    p.chipNodes.set(opt.optionTokenId, chip);
     bankEl.appendChild(chip);
   }
 
-  if (remainingCount === 0 && total > 0) {
-    bankEl.appendChild(el('span', { className: 'muted small', textContent: '所有答案已填入，確認後可點擊「提交答案」。' }));
+  const doneHint = el('span', {
+    id: 'answer-bank-done-hint',
+    className: 'muted small hidden',
+    textContent: '所有答案已填入，確認後可點擊「提交答案」。',
+  });
+  bankEl.appendChild(doneHint);
+  p.domBuiltKey = `${p.sessionId}:${p.viewMode}`;
+}
+
+function renderPracticeView(forceRebuild = false) {
+  const p = state.practice;
+  if (!p.snapshot) return;
+  const targetKey = `${p.sessionId}:${p.viewMode}`;
+  if (forceRebuild || p.domBuiltKey !== targetKey || p.slotNodes.size === 0) {
+    buildPracticeDOM();
   }
+
+  const qs = p.snapshot.questions || [];
+  const total = qs.length;
+  const filled = qs.filter((q) => Boolean(p.draftAnswers[String(q.slotIndex)])).length;
+
+  $('practice-article-title').textContent = p.articleTitle;
+  $('practice-filled-count').textContent = String(filled);
+  $('practice-total-count').textContent = String(total);
+  $('btn-practice-submit').disabled = filled < total || p.isSubmitting || p.conflictHalted;
+
+  // 局部更新每個空格狀態（不重建文章 DOM，徹底消除畫面抖動）
+  for (const q of qs) {
+    const slotNode = p.slotNodes.get(q.slotIndex);
+    if (!slotNode) continue;
+    const tokenId = p.draftAnswers[String(q.slotIndex)] || null;
+    const opt = tokenId ? getOptionById(tokenId) : null;
+
+    slotNode.classList.toggle('is-filled', Boolean(opt));
+    slotNode.classList.toggle('is-active', p.activeSlotIndex === q.slotIndex);
+    slotNode.classList.toggle('is-selected-slot', p.selectedSlotIndex === q.slotIndex);
+    slotNode.setAttribute(
+      'aria-label',
+      opt ? `空格 ${q.slotIndex + 1}，已填 ${opt.text}` : `空格 ${q.slotIndex + 1}，未填`,
+    );
+
+    const expectedText = opt ? opt.text : String(q.slotIndex + 1);
+    const childClass = opt ? 'cloze-slot-text' : 'cloze-num';
+    const curChild = slotNode.firstElementChild;
+    if (!curChild || curChild.className !== childClass || curChild.textContent !== expectedText) {
+      clearNode(slotNode);
+      slotNode.appendChild(el('span', { className: childClass, textContent: expectedText }));
+    }
+  }
+
+  // 局部更新答案區晶片
+  const usedTokens = new Set(Object.values(p.draftAnswers).filter(Boolean));
+  let remainingCount = 0;
+  for (const opt of (p.snapshot.options || [])) {
+    const chip = p.chipNodes.get(opt.optionTokenId);
+    if (!chip) continue;
+    const isUsed = usedTokens.has(opt.optionTokenId);
+    if (!isUsed) remainingCount += 1;
+    chip.classList.toggle('is-used', isUsed);
+    chip.classList.toggle('is-selected', p.selectedChipId === opt.optionTokenId);
+  }
+
+  const doneHint = $('answer-bank-done-hint');
+  if (doneHint) {
+    doneHint.classList.toggle('hidden', !(remainingCount === 0 && total > 0));
+  }
+  updateAnswerBarPadding();
 }
 
 function assignChipToSlot(tokenId, targetSlotIndex) {
@@ -2204,16 +2515,18 @@ function assignChipToSlot(tokenId, targetSlotIndex) {
   if (srcSlot !== null) {
     if (srcSlot === targetSlotIndex) return;
     if (prevTargetToken) {
-      // 交換兩格
       p.draftAnswers[String(srcSlot)] = prevTargetToken;
+      recordSlotFillTiming(srcSlot);
     } else {
       delete p.draftAnswers[String(srcSlot)];
     }
   }
   p.draftAnswers[targetKey] = tokenId;
+  recordSlotFillTiming(targetSlotIndex);
   p.activeSlotIndex = targetSlotIndex;
   p.selectedChipId = null;
   p.selectedSlotIndex = null;
+  saveLocalDraftFallback(p.sessionId, p.draftAnswers, p.timing);
   scheduleDraftSave();
   renderPracticeView();
 }
@@ -2224,6 +2537,7 @@ function removeTokenFromSlot(slotIndex) {
   delete state.practice.draftAnswers[key];
   state.practice.selectedSlotIndex = null;
   state.practice.selectedChipId = null;
+  saveLocalDraftFallback(state.practice.sessionId, state.practice.draftAnswers, state.practice.timing);
   scheduleDraftSave();
   renderPracticeView();
 }
@@ -2377,6 +2691,10 @@ function queueDraftSave() {
   if (!state.practice.sessionId || state.practice.conflictHalted || state.practice.isSubmitting) return;
   const targetSessionId = state.practice.sessionId;
   const snapshotDraft = { ...state.practice.draftAnswers };
+  const snapshotTiming = {
+    activeMs: getCurrentActiveMs(),
+    slots: JSON.parse(JSON.stringify(state.practice.timing?.slots || {})),
+  };
   const localRev = state.practice.revision;
 
   state.practice.saveChain = state.practice.saveChain.then(async () => {
@@ -2399,12 +2717,17 @@ function queueDraftSave() {
         if ((data.revision || 0) > localRev) {
           state.practice.conflictHalted = true;
           state.practice.draftAnswers = { ...(data.draftAnswers || {}) };
+          if (data.draftTiming) {
+            state.practice.timing.activeMs = Number(data.draftTiming.activeMs || 0);
+            state.practice.timing.slots = { ...(data.draftTiming.slots || {}) };
+          }
           state.practice.revision = data.revision;
           throw new Error('SESSION_CONFLICT');
         }
         const nextRev = (data.revision || 0) + 1;
         tx.update(ref, {
           draftAnswers: snapshotDraft,
+          draftTiming: snapshotTiming,
           revision: nextRev,
           updatedAt: Date.now(),
         });
@@ -2426,7 +2749,7 @@ function queueDraftSave() {
         showToast('此練習已不存在。', 'error');
         $('practice-draft-state').textContent = '草稿遺失';
       } else {
-        $('practice-draft-state').textContent = '暫未同步（離線）';
+        $('practice-draft-state').textContent = '暫未同步（已保留本地作答）';
       }
     }
   });
@@ -2448,11 +2771,13 @@ async function handleSubmitPractice() {
     p.saveTimer = null;
   }
 
+  pausePracticeTimer();
   p.isSubmitting = true;
   renderPracticeView();
 
   const todayDay = getLocalStudyDay();
   const draftToSubmit = { ...p.draftAnswers };
+  const timingToSubmit = JSON.parse(JSON.stringify(p.timing?.slots || {}));
 
   try {
     setLoading(true, '正在批改並更新遺忘曲線...');
@@ -2494,7 +2819,7 @@ async function handleSubmitPractice() {
       }
 
       const snapshot = JSON.parse(sData.questionSnapshot);
-      finalGraded = gradePracticeSession(snapshot, draftToSubmit);
+      finalGraded = gradePracticeSession(snapshot, draftToSubmit, timingToSubmit);
       finalBank = kSnap.exists() ? decodeBankPayload(kSnap.data().payload) : createEmptyBank();
       const curProg = prSnap.exists() ? decodeProgressPayload(prSnap.data().payload) : createEmptyProgress();
 
@@ -2524,6 +2849,11 @@ async function handleSubmitPractice() {
       });
     });
 
+    clearLocalDraftFallback(p.sessionId);
+    if (!alreadyCompleted) {
+      state.todayCompletedCount = (state.todayCompletedCount || 0) + 1;
+    }
+
     if (finalMetaPatch) {
       const art = state.articles.find((a) => a.id === p.articleId);
       if (art) Object.assign(art, finalMetaPatch);
@@ -2547,8 +2877,9 @@ async function handleSubmitPractice() {
     switchView('result');
   } catch (err) {
     p.isSubmitting = false;
+    resumePracticeTimer();
     renderPracticeView();
-    showToast(`提交尚未同步，請勿關閉頁面：${formatErr(err)}`, 'error', 6000);
+    showToast(`提交尚未同步，本地作答已保留，請勿關閉頁面：${formatErr(err)}`, 'error', 6000);
   } finally {
     setLoading(false);
   }
@@ -2563,9 +2894,12 @@ function renderResultView(graded, content, progress, articleId, scopeType, scope
   $('result-headline').textContent = isPerfect
     ? `完美完成！${graded.correct} / ${graded.total}（100%）`
     : `完成訂正：${graded.correct} / ${graded.total}（${graded.accuracyPct}%）`;
+  const avgSecText = graded.avgResponseMs > 0
+    ? `（平均每題 ${(graded.avgResponseMs / 1000).toFixed(1)} 秒）`
+    : '';
   $('result-subtext').textContent = isPerfect
-    ? '所有空格皆答對，系統已延長本次知識點的下次複習間隔。'
-    : `共有 ${graded.wrong} 題答錯，已提高這些知識點在未來練習的抽選優先度。`;
+    ? `所有空格皆答對${avgSecText}，系統已結合反應時間延長本次知識點的複習間隔。`
+    : `共有 ${graded.wrong} 題答錯${avgSecText}，已提高這些知識點在未來練習的抽選優先度。`;
 
   const retryBtn = $('btn-result-retry');
   const nextBtn = $('btn-result-next');
@@ -2920,6 +3254,12 @@ function bindEvents() {
     state.searchStatus = e.target.value;
     renderArticleList();
   });
+  if ($('lib-sort-select')) {
+    $('lib-sort-select').addEventListener('change', (e) => {
+      state.sortBy = e.target.value;
+      renderArticleList();
+    });
+  }
 
   // Import Modal
   $('import-file-input').addEventListener('change', (e) => handleImportFileSelect(e.target.files?.[0]));
@@ -2938,7 +3278,7 @@ function bindEvents() {
   $('btn-bank-back').addEventListener('click', () => switchView('library'));
   $('btn-bank-practice').addEventListener('click', () => startPractice({ scopeType: 'article', articleId: state.bank.articleId }));
   $('btn-ai-copy-prompt').addEventListener('click', handleCopyAiPrompt);
-  $('btn-ai-byok-run').addEventListener('click', handleRunByokAi);
+  $('btn-ai-byok-run').addEventListener('click', handleRunAutoAi);
   $('btn-ai-import-json').addEventListener('click', handleImportAiJson);
   $('btn-manual-phrase-add').addEventListener('click', handleManualAddPhrase);
   $('manual-phrase-input').addEventListener('keydown', (e) => {
@@ -2962,12 +3302,13 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       state.practice.viewMode = btn.dataset.practiceView;
       document.querySelectorAll('[data-practice-view]').forEach((b) => b.classList.toggle('active', b === btn));
-      renderPracticeView();
+      renderPracticeView(true);
     });
   });
   $('btn-practice-prev').addEventListener('click', () => jumpToRelativeSlot(-1));
   $('btn-practice-next').addEventListener('click', () => jumpToRelativeSlot(1));
   $('btn-practice-exit').addEventListener('click', () => {
+    pausePracticeTimer();
     if (state.practice.saveTimer) {
       clearTimeout(state.practice.saveTimer);
       state.practice.saveTimer = null;
@@ -2976,6 +3317,23 @@ function bindEvents() {
     switchView('dashboard');
   });
   $('btn-practice-submit').addEventListener('click', handleSubmitPractice);
+
+  // 監聽分頁切換與視窗焦點，暫停／恢復作答計時
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pausePracticeTimer();
+    else if (state.activeView === 'practice') resumePracticeTimer();
+  });
+  window.addEventListener('blur', () => pausePracticeTimer());
+  window.addEventListener('focus', () => {
+    if (state.activeView === 'practice' && !document.hidden) resumePracticeTimer();
+  });
+
+  // 動態同步固定底部答案列高度，確保永不遮擋文章最後幾行
+  const barEl = document.querySelector('#view-practice .sticky-answer-bar');
+  if (barEl && typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => updateAnswerBarPadding());
+    ro.observe(barEl);
+  }
 
   // Errors View
   document.querySelectorAll('[data-error-tab]').forEach((btn) => {
@@ -2986,27 +3344,10 @@ function bindEvents() {
     });
   });
 
-  // Settings View
-  $('form-byok').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const cfg = {
-      provider: $('byok-provider').value,
-      endpoint: $('byok-endpoint').value.trim(),
-      model: $('byok-model').value.trim(),
-      key: $('byok-key').value.trim(),
-    };
-    try {
-      localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(cfg));
-      showToast('已將 BYOK 設定儲存於此瀏覽器本機。', 'success');
-    } catch {
-      showToast('無法寫入瀏覽器 localStorage。', 'error');
-    }
-  });
-  $('btn-byok-clear').addEventListener('click', () => {
-    try { localStorage.removeItem(BYOK_STORAGE_KEY); } catch {}
-    loadByokForm();
-    showToast('已清除本機 BYOK 金鑰。', 'info');
-  });
+  // Settings View (AI 服務狀態與維護)
+  if ($('btn-ai-check')) {
+    $('btn-ai-check').addEventListener('click', () => checkAiServiceStatus());
+  }
   $('btn-clear-idb').addEventListener('click', async () => {
     await idbClearUser();
     state.deepSearchHits = null;

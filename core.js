@@ -26,6 +26,13 @@ export const LEARNING_CONFIG = Object.freeze({
   EMA_NEW_WEIGHT: 0.35,
   MIN_CONCEPT_WEIGHT: 0.4,
   SAME_PHRASE_DECAY: 0.65,
+  MIN_VALID_RESPONSE_MS: 400,
+  MAX_VALID_RESPONSE_MS: 120000,
+  OUTLIER_RATIO: 2.8,
+  TIME_EMA_OLD: 0.7,
+  TIME_EMA_NEW: 0.3,
+  FAST_RATIO: 0.85,
+  SLOW_RATIO: 1.35,
 });
 
 const EPOCH_UTC_MS = Date.UTC(2026, 0, 1);
@@ -524,13 +531,20 @@ export function encodeProgressPayload(progress) {
     c.lastDay ?? 0,
     c.dueDay ?? 0,
     c.lastResult === 1 ? 1 : 0,
+    Math.round(c.avgMs || 0),
+    Math.round(c.lastMs || 0),
+    c.timeCount || 0,
+    c.fastCorrectCount || 0,
+    c.slowCorrectCount || 0,
+    c.timeTrend || 0,
   ]);
   const eArr = Object.entries(progress.exposures || {}).map(([idStr, e]) => [
     Number(idStr),
     e.count || 0,
     e.lastDay ?? 0,
+    Math.round(e.lastMs || 0),
   ]);
-  return JSON.stringify({ v: 1, c: cArr, e: eArr });
+  return JSON.stringify({ v: 2, c: cArr, e: eArr });
 }
 
 export function decodeProgressPayload(payloadStr) {
@@ -538,7 +552,24 @@ export function decodeProgressPayload(payloadStr) {
   const raw = JSON.parse(payloadStr);
   const concepts = {};
   if (Array.isArray(raw.c)) {
-    for (const [id, correct, wrong, streak, familiarity, intervalStep, lastDay, dueDay, lastResult] of raw.c) {
+    for (const tuple of raw.c) {
+      const [
+        id,
+        correct,
+        wrong,
+        streak,
+        familiarity,
+        intervalStep,
+        lastDay,
+        dueDay,
+        lastResult,
+        avgMs = 0,
+        lastMs = 0,
+        timeCount = 0,
+        fastCorrectCount = 0,
+        slowCorrectCount = 0,
+        timeTrend = 0,
+      ] = tuple;
       concepts[id] = {
         correct,
         wrong,
@@ -548,21 +579,27 @@ export function decodeProgressPayload(payloadStr) {
         lastDay,
         dueDay,
         lastResult,
+        avgMs: avgMs || 0,
+        lastMs: lastMs || 0,
+        timeCount: timeCount || 0,
+        fastCorrectCount: fastCorrectCount || 0,
+        slowCorrectCount: slowCorrectCount || 0,
+        timeTrend: timeTrend || 0,
       };
     }
   }
   const exposures = {};
   if (Array.isArray(raw.e)) {
-    for (const [id, count, lastDay] of raw.e) {
-      exposures[id] = { count, lastDay };
+    for (const tuple of raw.e) {
+      const [id, count, lastDay, lastMs = 0] = tuple;
+      exposures[id] = { count, lastDay, lastMs: lastMs || 0 };
     }
   }
   return { concepts, exposures };
 }
 
 /**
- * 預估此題庫下「所有概念與位置都反覆練習多年」的最壞進度位元組數
- * 單筆概念約 [99,999,999,99,100,99,99999,99999,1]；單筆位置約 [999,999,99999]
+ * 預估此題庫下「所有概念與位置都反覆練習多年」的最壞進度位元組數 (v2)
  */
 export function estimateWorstCaseProgressBytes(bank) {
   const cArr = (bank.phrases || []).map((p) => [
@@ -575,13 +612,20 @@ export function estimateWorstCaseProgressBytes(bank) {
     99999,
     99999,
     1,
+    99999,
+    99999,
+    999,
+    999,
+    999,
+    1,
   ]);
   const eArr = (bank.occurrences || []).map((o) => [
     Math.max(o.id, 999),
     999,
     99999,
+    99999,
   ]);
-  return utf8ByteLength(JSON.stringify({ v: 1, c: cArr, e: eArr }));
+  return utf8ByteLength(JSON.stringify({ v: 2, c: cArr, e: eArr }));
 }
 
 export function cloneBank(bank) {
@@ -1128,11 +1172,12 @@ export function buildPracticeSnapshot(content, bank, progress, todayDay, maxBlan
         sP += 3.0;
       } else {
         if (c.lastResult === 0) sP += 3.5;
+        if ((c.timeTrend || 0) > 0) sP += 0.8; // 反應時間持續變長，適度提高複習優先度
         if (c.dueDay !== undefined && c.dueDay <= todayDay) {
           sP += 2.5 + Math.min(Math.max(0, todayDay - c.dueDay) * 0.25, 2.5);
         }
         sP += Math.min(Math.max(0, todayDay - (c.lastDay ?? todayDay)) * 0.1, 2.0);
-        if ((c.streak || 0) >= 3 && (c.dueDay === undefined || c.dueDay > todayDay)) {
+        if ((c.streak || 0) >= 3 && (c.dueDay === undefined || c.dueDay > todayDay) && (c.timeTrend || 0) <= 0) {
           sP *= 0.5;
         }
         sP = Math.max(LEARNING_CONFIG.MIN_CONCEPT_WEIGHT, sP);
@@ -1186,19 +1231,47 @@ export function buildPracticeSnapshot(content, bank, progress, todayDay, maxBlan
 
 // ---------- 11. 批改與結算（大小寫完全照原文＋防幽靈進度） ----------
 
-export function gradePracticeSession(snapshot, draftAnswers) {
+export function sanitizeResponseMs(rawMs) {
+  if (typeof rawMs !== 'number' || !Number.isFinite(rawMs) || rawMs <= 0) return 0;
+  if (rawMs < LEARNING_CONFIG.MIN_VALID_RESPONSE_MS) return LEARNING_CONFIG.MIN_VALID_RESPONSE_MS;
+  if (rawMs > LEARNING_CONFIG.MAX_VALID_RESPONSE_MS) return LEARNING_CONFIG.MAX_VALID_RESPONSE_MS;
+  return Math.round(rawMs);
+}
+
+export function classifyResponseSpeed(responseMs, prevConcept, phraseText = '') {
+  if (!responseMs || responseMs <= 0) return null;
+  const hasBaseline = prevConcept && (prevConcept.timeCount || 0) >= 2 && (prevConcept.avgMs || 0) > 0;
+  const charLen = Array.from(String(phraseText || '')).length;
+  const baseline = hasBaseline
+    ? prevConcept.avgMs
+    : Math.min(20000, Math.max(3500, 2500 + charLen * 350));
+  if (responseMs <= baseline * LEARNING_CONFIG.FAST_RATIO) return 'fast';
+  if (responseMs >= baseline * LEARNING_CONFIG.SLOW_RATIO) return 'slow';
+  return 'medium';
+}
+
+export function gradePracticeSession(snapshot, draftAnswers, timingBySlot = null) {
   const optionMap = new Map((snapshot.options || []).map((opt) => [opt.optionTokenId, opt]));
   const items = [];
   const wrongItems = [];
   let correctCount = 0;
+  let totalResponseMs = 0;
+  let timedCount = 0;
 
   for (const q of snapshot.questions || []) {
     const tokenId = draftAnswers ? draftAnswers[String(q.slotIndex)] : null;
     const chosenOpt = tokenId ? optionMap.get(tokenId) : null;
     const chosenText = chosenOpt ? chosenOpt.text : '';
-    // 以文字精確比對（大小寫照原文），不比對原始位置 ID
     const isCorrect = chosenText === q.expectedText;
     if (isCorrect) correctCount += 1;
+
+    const slotTiming = timingBySlot ? timingBySlot[String(q.slotIndex)] : null;
+    const responseMs = slotTiming ? sanitizeResponseMs(slotTiming.accumulatedMs) : 0;
+    const changeCount = slotTiming && Number.isFinite(slotTiming.changeCount) ? slotTiming.changeCount : 0;
+    if (responseMs > 0) {
+      totalResponseMs += responseMs;
+      timedCount += 1;
+    }
 
     const item = {
       slotIndex: q.slotIndex,
@@ -1210,6 +1283,8 @@ export function gradePracticeSession(snapshot, draftAnswers) {
       chosenText,
       tokenId: tokenId || null,
       isCorrect,
+      responseMs,
+      changeCount,
       sentence: q.sentence || '',
     };
     items.push(item);
@@ -1219,12 +1294,15 @@ export function gradePracticeSession(snapshot, draftAnswers) {
   const total = items.length;
   const wrong = total - correctCount;
   const accuracyPct = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+  const avgResponseMs = timedCount > 0 ? Math.round(totalResponseMs / timedCount) : 0;
 
   return {
     total,
     correct: correctCount,
     wrong,
     accuracyPct,
+    totalResponseMs,
+    avgResponseMs,
     items,
     wrongItems,
   };
@@ -1236,6 +1314,12 @@ export function computeConceptSummary(bank, progress, todayDay) {
   let dueConceptCount = 0;
   let weakConceptCount = 0;
   let historyWrongCount = 0;
+  let fastCorrectTotal = 0;
+  let slowCorrectTotal = 0;
+  let improvingConceptCount = 0;
+  let slowingConceptCount = 0;
+  let weightedMsSum = 0;
+  let weightedMsCount = 0;
 
   for (const [idStr, c] of Object.entries(progress.concepts || {})) {
     const id = Number(idStr);
@@ -1250,6 +1334,14 @@ export function computeConceptSummary(bank, progress, todayDay) {
     }
     if (c.lastResult === 0) weakConceptCount += 1;
     if ((c.wrong || 0) > 0) historyWrongCount += 1;
+    fastCorrectTotal += c.fastCorrectCount || 0;
+    slowCorrectTotal += c.slowCorrectCount || 0;
+    if ((c.timeTrend || 0) < 0) improvingConceptCount += 1;
+    if ((c.timeTrend || 0) > 0) slowingConceptCount += 1;
+    if ((c.avgMs || 0) > 0 && (c.timeCount || 0) > 0) {
+      weightedMsSum += c.avgMs * c.timeCount;
+      weightedMsCount += c.timeCount;
+    }
   }
 
   return {
@@ -1257,43 +1349,108 @@ export function computeConceptSummary(bank, progress, todayDay) {
     dueConceptCount,
     weakConceptCount,
     historyWrongCount,
+    fastCorrectTotal,
+    slowCorrectTotal,
+    improvingConceptCount,
+    slowingConceptCount,
+    conceptAvgResponseMs: weightedMsCount > 0 ? Math.round(weightedMsSum / weightedMsCount) : 0,
   };
+}
+
+function medianNumber(nums) {
+  if (!nums || nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
 export function settlePracticeResult(bank, currentProgress, articleMeta, graded, todayDay) {
   const nextProgress = cloneProgress(currentProgress);
   const existingPhraseIds = new Set((bank.phrases || []).map((p) => p.id));
   const existingOccIds = new Set((bank.occurrences || []).map((o) => o.id));
+  const phraseById = new Map((bank.phrases || []).map((p) => [p.id, p]));
 
   // 1. 依概念分組：同一概念在一份練習抽中多格，狀態僅於結算更新一次
   const grouped = new Map();
   for (const item of graded.items) {
     if (!existingPhraseIds.has(item.phraseId)) continue; // 防幽靈進度
     if (!grouped.has(item.phraseId)) {
-      grouped.set(item.phraseId, { correct: 0, wrong: 0 });
+      grouped.set(item.phraseId, { correct: 0, wrong: 0, times: [], maxChanges: 0 });
     }
     const g = grouped.get(item.phraseId);
     if (item.isCorrect) g.correct += 1;
     else g.wrong += 1;
+    if (item.responseMs > 0) g.times.push(item.responseMs);
+    if ((item.changeCount || 0) > g.maxChanges) g.maxChanges = item.changeCount || 0;
   }
 
-  for (const [phraseId, counts] of grouped.entries()) {
+  for (const [phraseId, group] of grouped.entries()) {
     const prev = nextProgress.concepts[phraseId];
     const isFirst = !prev || (prev.correct + prev.wrong) === 0;
-    const allCorrect = counts.wrong === 0;
+    const allCorrect = group.wrong === 0;
+    const repMs = medianNumber(group.times);
+    const phraseText = phraseById.get(phraseId)?.text || '';
+
+    // 歷史基準與異常值夾限（避免單次極端值破壞基準）
+    const prevAvgMs = prev?.avgMs || 0;
+    const prevTimeCount = prev?.timeCount || 0;
+    const clampedMs = (repMs > 0 && prevTimeCount >= 2 && prevAvgMs > 0)
+      ? Math.min(repMs, Math.round(prevAvgMs * LEARNING_CONFIG.OUTLIER_RATIO))
+      : repMs;
+
+    const speed = classifyResponseSpeed(repMs, prev, phraseText);
+    const hasEnoughHistory = prevTimeCount >= 2 && prevAvgMs > 0;
+
+    let nextAvgMs = prevAvgMs;
+    let nextTimeCount = prevTimeCount;
+    let nextTimeTrend = prev?.timeTrend || 0;
+    if (clampedMs > 0) {
+      nextTimeCount = prevTimeCount + 1;
+      nextAvgMs = prevTimeCount === 0 || prevAvgMs <= 0
+        ? clampedMs
+        : Math.round(LEARNING_CONFIG.TIME_EMA_OLD * prevAvgMs + LEARNING_CONFIG.TIME_EMA_NEW * clampedMs);
+      if (hasEnoughHistory) {
+        if (repMs <= prevAvgMs * LEARNING_CONFIG.FAST_RATIO) nextTimeTrend = -1;
+        else if (repMs >= prevAvgMs * LEARNING_CONFIG.SLOW_RATIO) nextTimeTrend = 1;
+        else nextTimeTrend = 0;
+      }
+    }
 
     let streak;
     let familiarity;
     let intervalStep;
     let lastResult;
+    let fastCorrectCount = prev?.fastCorrectCount || 0;
+    let slowCorrectCount = prev?.slowCorrectCount || 0;
 
     if (allCorrect) {
       streak = isFirst ? 1 : (prev.streak || 0) + 1;
-      intervalStep = isFirst ? 0 : (prev.intervalStep || 0) + 1;
-      familiarity = isFirst
-        ? 60
-        : Math.round((prev.familiarity || 0) + (100 - (prev.familiarity || 0)) * 0.35);
       lastResult = 1;
+
+      if (speed === 'fast') fastCorrectCount += 1;
+      else if (speed === 'slow') slowCorrectCount += 1;
+
+      // 輔助速度係數：歷史不足時大幅降低時間影響，且慢速答對絕不視為答錯
+      let gainFactor = 1.0;
+      let stepDelta = 1;
+      if (hasEnoughHistory && speed === 'fast') {
+        gainFactor = 1.2;
+        stepDelta = (streak >= 2 && nextTimeTrend <= 0) ? 2 : 1;
+      } else if (hasEnoughHistory && speed === 'slow') {
+        gainFactor = 0.65;
+        stepDelta = streak <= 1 ? 0 : 1;
+      }
+      if (group.maxChanges >= 3) {
+        gainFactor *= 0.85;
+      }
+
+      intervalStep = isFirst ? 0 : (prev.intervalStep || 0) + stepDelta;
+      if (isFirst) {
+        familiarity = speed === 'slow' ? 52 : 60;
+      } else {
+        const gain = (100 - (prev.familiarity || 0)) * 0.35 * gainFactor;
+        familiarity = Math.round((prev.familiarity || 0) + Math.max(2, gain));
+      }
     } else {
       streak = 0;
       intervalStep = 0;
@@ -1304,14 +1461,20 @@ export function settlePracticeResult(bank, currentProgress, articleMeta, graded,
     }
 
     nextProgress.concepts[phraseId] = {
-      correct: (prev?.correct || 0) + counts.correct,
-      wrong: (prev?.wrong || 0) + counts.wrong,
+      correct: (prev?.correct || 0) + group.correct,
+      wrong: (prev?.wrong || 0) + group.wrong,
       streak,
       familiarity: Math.min(100, Math.max(0, familiarity)),
       intervalStep,
       lastDay: todayDay,
       dueDay: todayDay + getIntervalDays(intervalStep),
       lastResult,
+      avgMs: nextAvgMs,
+      lastMs: repMs || prev?.lastMs || 0,
+      timeCount: nextTimeCount,
+      fastCorrectCount,
+      slowCorrectCount,
+      timeTrend: nextTimeTrend,
     };
   }
 
@@ -1322,6 +1485,7 @@ export function settlePracticeResult(bank, currentProgress, articleMeta, graded,
     nextProgress.exposures[item.occId] = {
       count: (prevExp?.count || 0) + 1,
       lastDay: todayDay,
+      lastMs: item.responseMs || prevExp?.lastMs || 0,
     };
   }
 
@@ -1341,12 +1505,20 @@ export function settlePracticeResult(bank, currentProgress, articleMeta, graded,
     nextStep = 0;
   }
 
+  const prevTotalMs = articleMeta.totalResponseMs || 0;
+  const newTotalMs = prevTotalMs + (graded.totalResponseMs || 0);
+  const newTotalAnswers = (articleMeta.totalAnswers || 0) + graded.total;
+
   const conceptSummary = computeConceptSummary(bank, nextProgress, todayDay);
 
   const metaPatch = {
     practiceCount: prevPracticeCount + 1,
-    totalAnswers: (articleMeta.totalAnswers || 0) + graded.total,
+    totalAnswers: newTotalAnswers,
     totalCorrect: (articleMeta.totalCorrect || 0) + graded.correct,
+    totalResponseMs: newTotalMs,
+    avgResponseMs: newTotalAnswers > 0 && newTotalMs > 0 ? Math.round(newTotalMs / newTotalAnswers) : (articleMeta.avgResponseMs || 0),
+    lastPracticeTotalMs: graded.totalResponseMs || 0,
+    lastPracticeAvgMs: graded.avgResponseMs || 0,
     familiarity: Math.min(100, Math.max(0, newFam)),
     intervalStep: nextStep,
     lastPracticedDay: todayDay,

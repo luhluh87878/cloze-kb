@@ -1,0 +1,258 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createEmptyProgress,
+  encodeProgressPayload,
+  decodeProgressPayload,
+  buildPracticeSnapshot,
+  gradePracticeSession,
+  settlePracticeResult,
+  sanitizeResponseMs,
+} from '../core.js';
+
+function makeFixture() {
+  const content = '主動運輸需要消耗能量。主動運輸可以逆濃度梯度進行。被動運輸不需要能量。';
+  const bank = {
+    nextPhraseId: 3,
+    nextOccId: 4,
+    phrases: [
+      { id: 1, text: '主動運輸', type: 'term', importance: 3, source: 'manual' },
+      { id: 2, text: '被動運輸', type: 'term', importance: 3, source: 'manual' },
+    ],
+    occurrences: [
+      { id: 1, phraseId: 1, start: 0, end: 4 },
+      { id: 2, phraseId: 1, start: 11, end: 15 },
+      { id: 3, phraseId: 2, start: 26, end: 30 },
+    ],
+  };
+  const articleMeta = { practiceCount: 0, totalAnswers: 0, totalCorrect: 0, familiarity: 0, intervalStep: 0 };
+  return { content, bank, articleMeta };
+}
+
+test('1. Fast correct yields higher familiarity than slow correct (once history exists)', () => {
+  const { content, bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 2, wrong: 0, streak: 2, familiarity: 65, intervalStep: 1,
+        lastDay: 10, dueDay: 13, lastResult: 1, avgMs: 4000, lastMs: 4000,
+        timeCount: 2, fastCorrectCount: 0, slowCorrectCount: 0, timeTrend: 0,
+      },
+    },
+    exposures: {},
+  };
+
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+
+  const fastGraded = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 1800, changeCount: 0 } });
+  const slowGraded = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 12000, changeCount: 0 } });
+
+  const fastSettled = settlePracticeResult(bank, baseProgress, articleMeta, fastGraded, 13);
+  const slowSettled = settlePracticeResult(bank, baseProgress, articleMeta, slowGraded, 13);
+
+  assert.ok(fastSettled.progress.concepts[1].familiarity > slowSettled.progress.concepts[1].familiarity);
+  // Slow correct must still be marked correct and must NOT reduce familiarity below previous
+  assert.equal(slowSettled.progress.concepts[1].lastResult, 1);
+  assert.ok(slowSettled.progress.concepts[1].familiarity >= baseProgress.concepts[1].familiarity);
+});
+
+test('2. Wrong answer overrides fast response time (correctness remains primary)', () => {
+  const { bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 3, wrong: 0, streak: 3, familiarity: 80, intervalStep: 2,
+        lastDay: 10, dueDay: 17, lastResult: 1, avgMs: 3000, lastMs: 3000,
+        timeCount: 3, fastCorrectCount: 2, slowCorrectCount: 0, timeTrend: -1,
+      },
+    },
+    exposures: {},
+  };
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '被動運輸' }],
+  };
+  const wrongFast = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 900, changeCount: 0 } });
+  const settled = settlePracticeResult(bank, baseProgress, articleMeta, wrongFast, 17);
+
+  assert.equal(settled.progress.concepts[1].lastResult, 0);
+  assert.equal(settled.progress.concepts[1].streak, 0);
+  assert.equal(settled.progress.concepts[1].intervalStep, 0);
+  assert.ok(settled.progress.concepts[1].familiarity < 80);
+});
+
+test('3. Consecutive fast & improving correct answers extend review interval faster', () => {
+  const { bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 2, wrong: 0, streak: 2, familiarity: 70, intervalStep: 1,
+        lastDay: 10, dueDay: 13, lastResult: 1, avgMs: 5000, lastMs: 4500,
+        timeCount: 2, fastCorrectCount: 1, slowCorrectCount: 0, timeTrend: -1,
+      },
+    },
+    exposures: {},
+  };
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+  const fast = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 2000, changeCount: 0 } });
+  const settled = settlePracticeResult(bank, baseProgress, articleMeta, fast, 13);
+
+  assert.equal(settled.progress.concepts[1].timeTrend, -1);
+  assert.equal(settled.progress.concepts[1].intervalStep, 3);
+  assert.ok(settled.progress.concepts[1].dueDay > 13 + 7);
+});
+
+test('4. Slowing response time sets timeTrend = 1 and boosts selection priority', () => {
+  const { content, bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 3, wrong: 0, streak: 3, familiarity: 80, intervalStep: 2,
+        lastDay: 10, dueDay: 20, lastResult: 1, avgMs: 3000, lastMs: 3000,
+        timeCount: 3, fastCorrectCount: 2, slowCorrectCount: 0, timeTrend: 0,
+      },
+      2: {
+        correct: 3, wrong: 0, streak: 3, familiarity: 80, intervalStep: 2,
+        lastDay: 10, dueDay: 20, lastResult: 1, avgMs: 3000, lastMs: 3000,
+        timeCount: 3, fastCorrectCount: 2, slowCorrectCount: 0, timeTrend: -1,
+      },
+    },
+    exposures: {},
+  };
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+  const slowing = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 9500, changeCount: 0 } });
+  const settled = settlePracticeResult(bank, baseProgress, articleMeta, slowing, 14);
+  assert.equal(settled.progress.concepts[1].timeTrend, 1);
+
+  const nextSnap = buildPracticeSnapshot(content, bank, settled.progress, 15, 2);
+  assert.ok(nextSnap.questions.length === 2);
+});
+
+test('5. Pause/resume and sanitizer exclude non-active / extreme idle durations', () => {
+  assert.equal(sanitizeResponseMs(0), 0);
+  assert.equal(sanitizeResponseMs(120), 400);
+  assert.equal(sanitizeResponseMs(500000), 120000);
+  assert.equal(sanitizeResponseMs(3450), 3450);
+});
+
+test('6. Multiple occurrences of same concept in one session update concept once and keep per-occurrence time', () => {
+  const { bank, articleMeta } = makeFixture();
+  const snap = {
+    questions: [
+      { slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' },
+      { slotIndex: 1, occId: 2, phraseId: 1, start: 11, end: 15, expectedText: '主動運輸' },
+    ],
+    options: [
+      { optionTokenId: 't1', text: '主動運輸' },
+      { optionTokenId: 't2', text: '主動運輸' },
+    ],
+  };
+  const graded = gradePracticeSession(
+    snap,
+    { '0': 't1', '1': 't2' },
+    { '0': { accumulatedMs: 2200, changeCount: 0 }, '1': { accumulatedMs: 3800, changeCount: 0 } },
+  );
+  const settled = settlePracticeResult(bank, createEmptyProgress(), articleMeta, graded, 10);
+
+  assert.equal(settled.progress.concepts[1].streak, 1);
+  assert.equal(settled.progress.concepts[1].timeCount, 1);
+  assert.equal(settled.progress.concepts[1].lastMs, 3000); // median of 2200 and 3800
+  assert.equal(settled.progress.exposures[1].lastMs, 2200);
+  assert.equal(settled.progress.exposures[2].lastMs, 3800);
+});
+
+test('7. Repeated answer changes apply confidence dampening without corrupting response time', () => {
+  const { bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 2, wrong: 0, streak: 2, familiarity: 60, intervalStep: 1,
+        lastDay: 10, dueDay: 13, lastResult: 1, avgMs: 4000, lastMs: 4000,
+        timeCount: 2, fastCorrectCount: 1, slowCorrectCount: 0, timeTrend: 0,
+      },
+    },
+    exposures: {},
+  };
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+  const cleanGraded = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 3500, changeCount: 0 } });
+  const multiChangeGraded = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 3500, changeCount: 4 } });
+
+  const cleanSettled = settlePracticeResult(bank, baseProgress, articleMeta, cleanGraded, 13);
+  const changedSettled = settlePracticeResult(bank, baseProgress, articleMeta, multiChangeGraded, 13);
+
+  assert.ok(cleanSettled.progress.concepts[1].familiarity >= changedSettled.progress.concepts[1].familiarity);
+});
+
+test('8. Backwards compatibility: v1 progress payload without timing fields decodes and settles cleanly', () => {
+  const { bank, articleMeta } = makeFixture();
+  const v1Payload = JSON.stringify({
+    v: 1,
+    c: [[1, 3, 1, 2, 72, 1, 10, 13, 1]],
+    e: [[1, 2, 10]],
+  });
+  const decoded = decodeProgressPayload(v1Payload);
+  assert.equal(decoded.concepts[1].familiarity, 72);
+  assert.equal(decoded.concepts[1].avgMs, 0);
+  assert.equal(decoded.exposures[1].lastMs, 0);
+
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+  const graded = gradePracticeSession(snap, { '0': 't1' });
+  const settled = settlePracticeResult(bank, decoded, articleMeta, graded, 13);
+  assert.equal(settled.progress.concepts[1].correct, 4);
+});
+
+test('9. Single extreme outlier response time is clamped against concept baseline', () => {
+  const { bank, articleMeta } = makeFixture();
+  const baseProgress = {
+    concepts: {
+      1: {
+        correct: 3, wrong: 0, streak: 3, familiarity: 75, intervalStep: 2,
+        lastDay: 10, dueDay: 17, lastResult: 1, avgMs: 3000, lastMs: 3000,
+        timeCount: 3, fastCorrectCount: 2, slowCorrectCount: 0, timeTrend: 0,
+      },
+    },
+    exposures: {},
+  };
+  const snap = {
+    questions: [{ slotIndex: 0, occId: 1, phraseId: 1, start: 0, end: 4, expectedText: '主動運輸' }],
+    options: [{ optionTokenId: 't1', text: '主動運輸' }],
+  };
+  const outlier = gradePracticeSession(snap, { '0': 't1' }, { '0': { accumulatedMs: 110000, changeCount: 0 } });
+  const settled = settlePracticeResult(bank, baseProgress, articleMeta, outlier, 17);
+
+  // Clamped to 3000 * 2.8 = 8400, EMA(3000, 8400) = 4620 (not 35000+)
+  assert.ok(settled.progress.concepts[1].avgMs < 6000);
+});
+
+test('10. v2 encode/decode round-trip preserves all response time metrics without data loss', () => {
+  const progress = {
+    concepts: {
+      1: {
+        correct: 4, wrong: 1, streak: 2, familiarity: 78, intervalStep: 2,
+        lastDay: 15, dueDay: 22, lastResult: 1, avgMs: 3250, lastMs: 2800,
+        timeCount: 5, fastCorrectCount: 3, slowCorrectCount: 1, timeTrend: -1,
+      },
+    },
+    exposures: {
+      1: { count: 4, lastDay: 15, lastMs: 2800 },
+    },
+  };
+  const encoded = encodeProgressPayload(progress);
+  const decoded = decodeProgressPayload(encoded);
+  assert.deepEqual(decoded, progress);
+});

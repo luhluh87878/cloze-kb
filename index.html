@@ -102,10 +102,15 @@
           <div class="kpi-card"><span class="kpi-label">文章總數</span><strong id="kpi-articles">0</strong></div>
           <div class="kpi-card"><span class="kpi-label">候選知識點</span><strong id="kpi-phrases">0</strong></div>
           <div class="kpi-card"><span class="kpi-label">累積練習次數</span><strong id="kpi-sessions">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">今日已完成</span><strong id="kpi-today-sessions">0</strong></div>
           <div class="kpi-card"><span class="kpi-label">累積答題數</span><strong id="kpi-answers">0</strong></div>
           <div class="kpi-card"><span class="kpi-label">整體正確率</span><strong id="kpi-accuracy">—</strong></div>
           <div class="kpi-card kpi-accent"><span class="kpi-label">待複習文章</span><strong id="kpi-due-articles">0</strong></div>
           <div class="kpi-card kpi-warn"><span class="kpi-label">待補強概念</span><strong id="kpi-weak-concepts">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">平均答題時間</span><strong id="kpi-avg-time">—</strong></div>
+          <div class="kpi-card"><span class="kpi-label">快速答對比例</span><strong id="kpi-fast-rate">—</strong></div>
+          <div class="kpi-card"><span class="kpi-label">答對但較慢</span><strong id="kpi-slow-correct">0</strong></div>
+          <div class="kpi-card"><span class="kpi-label">反應時間變長</span><strong id="kpi-slowing-concepts">0</strong></div>
         </div>
 
         <div class="card">
@@ -157,12 +162,19 @@
 
           <div class="card article-panel">
             <div class="search-toolbar">
-              <input id="lib-search-input" type="search" placeholder="搜尋標題或摘要..." />
+              <input id="lib-search-input" type="search" placeholder="搜尋標題、正文或摘要..." />
               <button id="btn-lib-deep-search" type="button" class="btn btn-outline">搜尋全文與題庫</button>
               <select id="lib-status-filter" aria-label="篩選文章狀態">
                 <option value="all">全部狀態</option>
                 <option value="ready">可練習</option>
                 <option value="needs_candidates">待建題庫</option>
+                <option value="due">待複習</option>
+              </select>
+              <select id="lib-sort-select" aria-label="排序方式">
+                <option value="recent_created">排序：最新建立</option>
+                <option value="familiarity_asc">排序：熟悉度低到高</option>
+                <option value="last_practiced">排序：最近練習</option>
+                <option value="due_first">排序：待複習優先</option>
               </select>
             </div>
             <p id="lib-search-hint" class="hint small">目前範圍：<span id="lib-scope-label">全知識庫</span></p>
@@ -198,14 +210,17 @@
         <div class="bank-tools-grid">
           <!-- AI 分析卡片 -->
           <div class="card">
-            <h3>AI 辨識候選字句</h3>
-            <p class="hint small">預設採免金鑰 Prompt 貼回 JSON（安全零費用）。若設定頁已填入本機 BYOK 金鑰，也可嘗試直連分析。</p>
+            <div class="card-header">
+              <h3>AI 辨識候選字句</h3>
+              <span id="bank-ai-status" class="status-pill status-ok">檢查中</span>
+            </div>
+            <p class="hint small">透過安全後端自動連線分析文章並推薦候選字句；若後端暫時忙碌，也可使用免金鑰 Prompt 貼回匯入。</p>
             <div class="btn-row">
-              <button id="btn-ai-copy-prompt" type="button" class="btn btn-outline btn-sm">產生並複製 Prompt</button>
-              <button id="btn-ai-byok-run" type="button" class="btn btn-primary btn-sm">使用本機 BYOK 分析</button>
+              <button id="btn-ai-byok-run" type="button" class="btn btn-primary btn-sm">AI 自動分析</button>
+              <button id="btn-ai-copy-prompt" type="button" class="btn btn-outline btn-sm">複製 Prompt</button>
             </div>
             <label class="field mt-sm">
-              <span>貼回 AI 回傳的 JSON</span>
+              <span>貼回 AI 回傳的 JSON（備援）</span>
               <textarea id="ai-json-input" rows="4" placeholder='貼上 AI 產生的 JSON 陣列或含 markdown 框線的回覆...'></textarea>
             </label>
             <button id="btn-ai-import-json" type="button" class="btn btn-outline btn-sm">驗證原文並匯入題庫</button>
@@ -349,43 +364,43 @@
         </div>
       </section>
 
-      <!-- ---------- 2.8 設定與本機 BYOK ---------- -->
+      <!-- ---------- 2.8 設定與 AI 服務狀態 ---------- -->
       <section id="view-settings" class="view hidden">
         <div class="section-header">
           <div>
-            <h2>設定與維護</h2>
-            <p class="muted">API 金鑰僅保存於此瀏覽器的本機儲存空間，絕不會寫入雲端資料庫</p>
+            <h2>系統狀態與維護</h2>
+            <p class="muted">AI 服務已由安全後端自動連線管理，無須手動輸入金鑰或技術參數</p>
           </div>
         </div>
 
         <div class="card">
-          <h3>選填：本機 BYOK AI 設定</h3>
-          <p class="hint small">提醒：共用裝置請勿填寫金鑰；部分 AI 服務端點在瀏覽器直連時可能受 CORS 限制，無法連線時可改用免金鑰 Prompt 貼回模式。</p>
-          <form id="form-byok" class="stack">
-            <label class="field">
-              <span>API 格式</span>
-              <select id="byok-provider">
-                <option value="gemini">Google Gemini（REST API）</option>
-                <option value="openai_compat">OpenAI 相容端點</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>端點 URL（選填，留空用預設）</span>
-              <input id="byok-endpoint" type="url" placeholder="https://..." />
-            </label>
-            <label class="field">
-              <span>模型名稱（選填）</span>
-              <input id="byok-model" type="text" placeholder="留空使用預設模型" />
-            </label>
-            <label class="field">
-              <span>API Key</span>
-              <input id="byok-key" type="password" placeholder="僅存本機 localStorage" autocomplete="off" />
-            </label>
-            <div class="btn-row">
-              <button type="submit" class="btn btn-primary btn-sm">儲存於本機</button>
-              <button id="btn-byok-clear" type="button" class="btn btn-outline btn-sm">清除本機金鑰</button>
+          <div class="card-header">
+            <h3>AI 服務狀態</h3>
+            <button id="btn-ai-check" type="button" class="btn btn-outline btn-sm">重新檢查連線</button>
+          </div>
+          <div class="stack mt-sm">
+            <div class="setting-row">
+              <div>
+                <strong>AI 後端連線狀態</strong>
+                <p class="muted small" id="ai-status-msg">正在檢查服務狀態...</p>
+              </div>
+              <span id="ai-status-conn" class="status-pill status-warn">檢查中</span>
             </div>
-          </form>
+            <div class="setting-row">
+              <div>
+                <strong>文章分析功能</strong>
+                <p class="muted small">自動理解全文並萃取核心知識</p>
+              </div>
+              <span id="ai-status-article" class="status-pill status-warn">檢查中</span>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>候選字句辨識</strong>
+                <p class="muted small">自動比對原文精確位置並排除重疊</p>
+              </div>
+              <span id="ai-status-candidate" class="status-pill status-warn">檢查中</span>
+            </div>
+          </div>
         </div>
 
         <div class="card">
